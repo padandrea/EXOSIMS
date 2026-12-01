@@ -431,6 +431,172 @@ class TestLIFESurveySimulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "valid target"):
             survey.get_life_zodiacal_rates(**arguments)
 
+    def test_life_reference_rate_provider(self):
+        """Validate EXOSIMS integration times for hypothetical planets."""
+        survey, inputs = _detection_case()
+
+        TL = LIFETargetList.__new__(LIFETargetList)
+
+        TL.Teff = np.array([5772.0]) * u.K
+        TL.radius = np.array([1.0]) * u.Rsun
+        TL.dist = np.array([10.0]) * u.pc
+        TL.L = np.array([1.0])
+
+        TL.diameter = (
+            2 * (TL.radius / TL.dist).decompose().value
+            * u.rad
+        ).to(u.mas)
+
+        TL.PlanetPhysicalModel = LIFEPlanetPhysicalModel(
+            verbose=False
+        )
+
+        survey.TargetList = TL
+
+        OS = survey.OpticalSystem
+
+        wavelengths = inputs["wavelengths"]
+        widths = inputs["bin_widths"]
+        mode = inputs["mode"]
+
+        fZ = 1.0 / u.arcsec**2
+        JEZ = 1.0 * u.photon / (
+            u.s * u.m**2 * u.arcsec**2
+        )
+
+        stellar_spectrum = TL.blackbody_photon_flux_density(
+            wavelengths,
+            TL.Teff[0],
+            TL.radius[0],
+            TL.dist[0],
+        )
+
+        physical_planet = (
+            TL.PlanetPhysicalModel.get_thermal_spectrum(
+                wavelengths,
+                288 * u.K,
+                1 * u.earthRad,
+                10 * u.pc,
+            )
+        )
+
+        contrast = (
+            np.sum(physical_planet * widths)
+            / np.sum(stellar_spectrum * widths)
+        ).decompose().value
+
+        dMag = -2.5 * np.log10(contrast)
+        WA = 100 * u.mas
+
+        # Explicit reference observation configuration.
+        def reference_context(
+            target_list,
+            sInd,
+            local_zodi,
+            exozodi,
+            observing_mode,
+            TK,
+        ):
+            self.assertIs(target_list, TL)
+            self.assertEqual(sInd, 0)
+            self.assertEqual(local_zodi, fZ)
+            self.assertEqual(exozodi, JEZ)
+
+            return {
+                "temperature": 288 * u.K,
+                "position_angle": 0 * u.deg,
+                "sky_positions": inputs["sky_positions"],
+                "pixel_solid_angles": inputs[
+                    "pixel_solid_angles"
+                ],
+                "rotation_angles": inputs["rotation_angles"],
+                "local_zodi_longitude": inputs[
+                    "local_zodi_longitude"
+                ],
+                "local_zodi_latitude": inputs[
+                    "local_zodi_latitude"
+                ],
+                "detector_pixels_per_output": inputs[
+                    "detector_pixels_per_output"
+                ],
+                "nEZ": 1.0,
+            }
+
+        OS.life_rate_provider = (
+            survey.make_life_rate_provider(
+                reference_context
+            )
+        )
+
+        # Independent reference using physical planet properties.
+        manual_inputs = dict(inputs)
+
+        manual_inputs["planet_sky_positions"] = (
+            np.array([[100.0, 0.0]]) * u.mas
+        )
+
+        manual_inputs["planet_spectral_fluxes"] = (
+            physical_planet
+        )
+
+        manual_inputs["stellar_angular_radius"] = (
+            TL.diameter[0] / 2
+        )
+
+        manual_inputs["stellar_spectral_flux"] = (
+            stellar_spectrum[0]
+        )
+
+        reference = survey.get_life_detection_metrics(
+            **manual_inputs
+        )
+
+        # Preserve the controlled two-bin observation fixture.
+        with patch.object(
+            OS,
+            "get_spectral_bins_from_mode",
+            return_value=(wavelengths, widths),
+        ):
+            result = OS.calc_intTime(
+                TL,
+                np.array([0]),
+                fZ,
+                JEZ,
+                np.array([dMag]),
+                WA,
+                mode,
+            )
+
+            np.testing.assert_allclose(
+                result.to_value(u.s),
+                reference[
+                    "required_integration_time"
+                ].to_value(u.s),
+                rtol=1e-12,
+                atol=0,
+            )
+
+            # Multiple independent hypothetical candidates.
+            times = OS.calc_intTime(
+                TL,
+                np.array([0, 0]),
+                fZ,
+                JEZ,
+                np.array([dMag, dMag + 5]),
+                WA,
+                mode,
+            )
+
+            self.assertEqual(times.shape, (2,))
+            self.assertGreater(times[1], times[0])
+
+            np.testing.assert_allclose(
+                times[0].to_value(u.s),
+                result[0].to_value(u.s),
+                rtol=1e-12,
+                atol=0,
+            )
+
     def test_life_target_detection_metrics(self):
         """Generate observation inputs directly from physical LIFE modules."""
         survey, inputs = _detection_case()

@@ -135,7 +135,6 @@ class LIFESurveySimulation(SurveySimulation):
             raise ValueError("sInd must identify a valid target star.")
 
         TL = self.TargetList
-        SU = self.SimulatedUniverse
         ZL = self.ZodiacalLight
         Obs = self.Observatory
         OS = self.OpticalSystem
@@ -150,6 +149,7 @@ class LIFESurveySimulation(SurveySimulation):
         # 2. Exozodiacal dust level
         # ---------------------------------------------------------
         if nEZ is None:
+            SU = self.SimulatedUniverse
             planet_indices = np.flatnonzero(np.asarray(SU.plan2star) == sInd)
 
             if planet_indices.size == 0:
@@ -360,6 +360,151 @@ class LIFESurveySimulation(SurveySimulation):
             "exozodi_left": exozodi_left,
             "exozodi_right": exozodi_right,
         }
+
+    def make_life_rate_provider(self, reference_context):
+        """Create a spectral-rate provider for hypothetical planets.
+
+        reference_context must be a callable receiving:
+
+            TL, sInd, fZ, JEZ, mode, TK
+
+        It returns the assumed planetary temperature, position
+        angle, explicit exozodi level, and observation geometry.
+
+        Actual simulated planet properties are never required.
+        """
+        if not callable(reference_context):
+            raise TypeError("reference_context must be callable.")
+
+        def provider(TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
+            if TL is not self.TargetList:
+                raise ValueError("TargetList does not match survey.")
+
+            sInds = np.atleast_1d(sInds)
+
+            if (
+                sInds.ndim != 1
+                or sInds.size == 0
+                or not np.issubdtype(sInds.dtype, np.integer)
+                or np.any(sInds < 0)
+                or np.any(sInds >= len(TL.dist))
+            ):
+                raise ValueError("Invalid target indices.")
+
+            n_candidates = sInds.size
+
+            def per_candidate(value, name):
+                if value is None:
+                    return [None] * n_candidates
+
+                values = np.atleast_1d(value)
+
+                if values.shape == (1,):
+                    return [values[0]] * n_candidates
+
+                if values.shape != (n_candidates,):
+                    raise ValueError(
+                        f"{name} must match candidate count."
+                    )
+
+                return values
+
+            contrasts = per_candidate(dMag, "dMag")
+            separations = per_candidate(WA, "WA")
+            local_zodi = per_candidate(fZ, "fZ")
+            exozodi = per_candidate(JEZ, "JEZ")
+
+            wavelengths, bin_widths = (
+                self.OpticalSystem.get_spectral_bins_from_mode(
+                    mode
+                )
+            )
+
+            signal_rows = []
+            variance_rows = []
+
+            for i, sInd in enumerate(sInds):
+                context = dict(
+                    reference_context(
+                        TL,
+                        sInd,
+                        local_zodi[i],
+                        exozodi[i],
+                        mode,
+                        TK,
+                    )
+                )
+
+                temperature = context.pop("temperature")
+                position_angle = context.pop("position_angle")
+
+                if context.get("nEZ") is None:
+                    raise ValueError(
+                        "Reference observations require explicit nEZ."
+                    )
+
+                separation = separations[i].to_value(u.rad)
+                angle = position_angle.to_value(u.rad)
+
+                if (
+                    not np.isfinite(separation)
+                    or separation < 0
+                    or not np.isfinite(angle)
+                ):
+                    raise ValueError("Invalid planet sky position.")
+
+                planet_position = np.array(
+                    [
+                        [
+                            separation * np.cos(angle),
+                            separation * np.sin(angle),
+                        ]
+                    ]
+                ) * u.rad
+
+                stellar_spectrum = (
+                    TL.blackbody_photon_flux_density(
+                        wavelengths,
+                        TL.Teff[sInd],
+                        TL.radius[sInd],
+                        TL.dist[sInd],
+                    )
+                )
+
+                planet_spectrum = (
+                    TL.PlanetPhysicalModel.get_spectrum_from_dmag(
+                        wavelengths,
+                        bin_widths,
+                        stellar_spectrum,
+                        contrasts[i],
+                        temperature,
+                    )
+                )
+
+                result = self.get_life_detection_metrics(
+                    sInd=int(sInd),
+                    wavelengths=wavelengths,
+                    bin_widths=bin_widths,
+                    planet_sky_positions=planet_position,
+                    planet_spectral_fluxes=planet_spectrum,
+                    stellar_angular_radius=TL.diameter[sInd] / 2,
+                    stellar_spectral_flux=stellar_spectrum[0],
+                    mode=mode,
+                    integration_time=1 * u.s,
+                    **context,
+                )
+
+                signal_rows.append(result["signal_rates"])
+                variance_rows.append(
+                    result["noise_variance_rates"]
+                )
+
+            return (
+                np.concatenate(signal_rows, axis=0),
+                np.concatenate(variance_rows, axis=0),
+            )
+
+        return provider
 
     def get_life_target_detection_metrics(
         self,
