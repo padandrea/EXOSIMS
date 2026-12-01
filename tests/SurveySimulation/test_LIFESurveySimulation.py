@@ -442,14 +442,9 @@ class TestLIFESurveySimulation(unittest.TestCase):
         TL.dist = np.array([10.0]) * u.pc
         TL.L = np.array([1.0])
 
-        TL.diameter = (
-            2 * (TL.radius / TL.dist).decompose().value
-            * u.rad
-        ).to(u.mas)
+        TL.diameter = (2 * (TL.radius / TL.dist).decompose().value * u.rad).to(u.mas)
 
-        TL.PlanetPhysicalModel = LIFEPlanetPhysicalModel(
-            verbose=False
-        )
+        TL.PlanetPhysicalModel = LIFEPlanetPhysicalModel(verbose=False)
 
         survey.TargetList = TL
 
@@ -460,9 +455,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         mode = inputs["mode"]
 
         fZ = 1.0 / u.arcsec**2
-        JEZ = 1.0 * u.photon / (
-            u.s * u.m**2 * u.arcsec**2
-        )
+        JEZ = 1.0 * u.photon / (u.s * u.m**2 * u.arcsec**2)
 
         stellar_spectrum = TL.blackbody_photon_flux_density(
             wavelengths,
@@ -471,19 +464,18 @@ class TestLIFESurveySimulation(unittest.TestCase):
             TL.dist[0],
         )
 
-        physical_planet = (
-            TL.PlanetPhysicalModel.get_thermal_spectrum(
-                wavelengths,
-                288 * u.K,
-                1 * u.earthRad,
-                10 * u.pc,
-            )
+        physical_planet = TL.PlanetPhysicalModel.get_thermal_spectrum(
+            wavelengths,
+            288 * u.K,
+            1 * u.earthRad,
+            10 * u.pc,
         )
 
         contrast = (
-            np.sum(physical_planet * widths)
-            / np.sum(stellar_spectrum * widths)
-        ).decompose().value
+            (np.sum(physical_planet * widths) / np.sum(stellar_spectrum * widths))
+            .decompose()
+            .value
+        )
 
         dMag = -2.5 * np.log10(contrast)
         WA = 100 * u.mas
@@ -506,50 +498,28 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 "temperature": 288 * u.K,
                 "position_angle": 0 * u.deg,
                 "sky_positions": inputs["sky_positions"],
-                "pixel_solid_angles": inputs[
-                    "pixel_solid_angles"
-                ],
+                "pixel_solid_angles": inputs["pixel_solid_angles"],
                 "rotation_angles": inputs["rotation_angles"],
-                "local_zodi_longitude": inputs[
-                    "local_zodi_longitude"
-                ],
-                "local_zodi_latitude": inputs[
-                    "local_zodi_latitude"
-                ],
-                "detector_pixels_per_output": inputs[
-                    "detector_pixels_per_output"
-                ],
+                "local_zodi_longitude": inputs["local_zodi_longitude"],
+                "local_zodi_latitude": inputs["local_zodi_latitude"],
+                "detector_pixels_per_output": inputs["detector_pixels_per_output"],
                 "nEZ": 1.0,
             }
 
-        OS.life_rate_provider = (
-            survey.make_life_rate_provider(
-                reference_context
-            )
-        )
+        OS.life_rate_provider = survey.make_life_rate_provider(reference_context)
 
         # Independent reference using physical planet properties.
         manual_inputs = dict(inputs)
 
-        manual_inputs["planet_sky_positions"] = (
-            np.array([[100.0, 0.0]]) * u.mas
-        )
+        manual_inputs["planet_sky_positions"] = np.array([[100.0, 0.0]]) * u.mas
 
-        manual_inputs["planet_spectral_fluxes"] = (
-            physical_planet
-        )
+        manual_inputs["planet_spectral_fluxes"] = physical_planet
 
-        manual_inputs["stellar_angular_radius"] = (
-            TL.diameter[0] / 2
-        )
+        manual_inputs["stellar_angular_radius"] = TL.diameter[0] / 2
 
-        manual_inputs["stellar_spectral_flux"] = (
-            stellar_spectrum[0]
-        )
+        manual_inputs["stellar_spectral_flux"] = stellar_spectrum[0]
 
-        reference = survey.get_life_detection_metrics(
-            **manual_inputs
-        )
+        reference = survey.get_life_detection_metrics(**manual_inputs)
 
         # Preserve the controlled two-bin observation fixture.
         with patch.object(
@@ -569,9 +539,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
             np.testing.assert_allclose(
                 result.to_value(u.s),
-                reference[
-                    "required_integration_time"
-                ].to_value(u.s),
+                reference["required_integration_time"].to_value(u.s),
                 rtol=1e-12,
                 atol=0,
             )
@@ -608,16 +576,12 @@ class TestLIFESurveySimulation(unittest.TestCase):
         TL.dist = np.array([10.0, 20.0]) * u.pc
         TL.L = np.array([1.0, 0.01])
 
-        TL.diameter = (
-            2 * (TL.radius / TL.dist).decompose().value * u.rad
-        ).to(u.mas)
+        TL.diameter = (2 * (TL.radius / TL.dist).decompose().value * u.rad).to(u.mas)
 
         SU = LIFESimulatedUniverse.__new__(LIFESimulatedUniverse)
 
         SU.TargetList = TL
-        SU.PlanetPhysicalModel = LIFEPlanetPhysicalModel(
-            verbose=False
-        )
+        SU.PlanetPhysicalModel = LIFEPlanetPhysicalModel(verbose=False)
 
         SU.nPlans = 3
 
@@ -626,13 +590,16 @@ class TestLIFESurveySimulation(unittest.TestCase):
         SU.Tp = np.array([288.0, 250.0, 350.0]) * u.K
         SU.Rp = np.array([1.0, 1.0, 2.0]) * u.earthRad
 
-        SU.planet_sky_positions = np.array(
-            [
-                [100.0, 40.0],
-                [50.0, 30.0],
-                [-70.0, 85.0],
-            ]
-        ) * u.mas
+        SU.planet_sky_positions = (
+            np.array(
+                [
+                    [100.0, 40.0],
+                    [50.0, 30.0],
+                    [-70.0, 85.0],
+                ]
+            )
+            * u.mas
+        )
 
         SU.nEZ = np.array([1.0, 1.0, 1.0])
 
@@ -644,9 +611,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         # Construct the reference observation manually.
         reference_inputs = dict(inputs)
 
-        reference_inputs["planet_sky_positions"] = (
-            SU.planet_sky_positions[[0, 2]]
-        )
+        reference_inputs["planet_sky_positions"] = SU.planet_sky_positions[[0, 2]]
 
         reference_inputs["planet_spectral_fluxes"] = (
             SU.PlanetPhysicalModel.get_thermal_spectrum(
@@ -657,22 +622,16 @@ class TestLIFESurveySimulation(unittest.TestCase):
             )
         )
 
-        reference_inputs["stellar_angular_radius"] = (
-            TL.diameter[0] / 2
-        )
+        reference_inputs["stellar_angular_radius"] = TL.diameter[0] / 2
 
-        reference_inputs["stellar_spectral_flux"] = (
-            TL.blackbody_photon_flux_density(
-                wavelengths,
-                5772.0 * u.K,
-                1.0 * u.Rsun,
-                10.0 * u.pc,
-            )[0]
-        )
+        reference_inputs["stellar_spectral_flux"] = TL.blackbody_photon_flux_density(
+            wavelengths,
+            5772.0 * u.K,
+            1.0 * u.Rsun,
+            10.0 * u.pc,
+        )[0]
 
-        reference = survey.get_life_detection_metrics(
-            **reference_inputs
-        )
+        reference = survey.get_life_detection_metrics(**reference_inputs)
 
         # Remove manually supplied physical properties.
         automatic_inputs = dict(inputs)
@@ -685,9 +644,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         ):
             automatic_inputs.pop(key)
 
-        result = survey.get_life_target_detection_metrics(
-            **automatic_inputs
-        )
+        result = survey.get_life_target_detection_metrics(**automatic_inputs)
 
         # Only planets around the selected star are included.
         np.testing.assert_array_equal(
@@ -726,9 +683,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
             )
 
             with self.assertRaises(ValueError):
-                survey.get_life_target_detection_metrics(
-                    **invalid_inputs
-                )
+                survey.get_life_target_detection_metrics(**invalid_inputs)
 
         # Explicitly reject observations without planetary candidates.
         SU.plan2star = np.array([0, 0, 0])
@@ -736,9 +691,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         empty_inputs = dict(automatic_inputs, sInd=1)
 
         with self.assertRaisesRegex(ValueError, "no planets"):
-            survey.get_life_target_detection_metrics(
-                **empty_inputs
-            )
+            survey.get_life_target_detection_metrics(**empty_inputs)
 
     def test_life_detection_metrics_manual_photon_budget(self):
         """Verify the assembled detection signal and photon-noise budget."""

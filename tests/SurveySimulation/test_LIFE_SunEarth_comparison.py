@@ -21,14 +21,14 @@ def blackbody_flux(wavelengths, temperature, radius, distance):
     d = distance.to_value(u.m)
 
     flux = (
-        2 * np.pi * c
+        2
+        * np.pi
+        * c
         / (lam**4 * np.expm1(h * c / (lam * k * temperature)))
         * (r / d) ** 2
     )
 
-    return (
-        flux * u.photon / (u.s * u.m**2 * u.m)
-    ).to(u.photon / (u.s * u.m**2 * u.um))
+    return (flux * u.photon / (u.s * u.m**2 * u.m)).to(u.photon / (u.s * u.m**2 * u.um))
 
 
 class TestLIFESunEarthComparison(unittest.TestCase):
@@ -80,9 +80,7 @@ class TestLIFESunEarthComparison(unittest.TestCase):
             pixels_per_axis=64,
         )
 
-        rotation_angles = (
-            np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False) * u.rad
-        )
+        rotation_angles = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False) * u.rad
 
         with tempfile.TemporaryDirectory() as cachedir:
             survey.Observatory = LIFEObservatory(
@@ -97,9 +95,10 @@ class TestLIFESunEarthComparison(unittest.TestCase):
                 sInd=0,
                 wavelengths=wavelengths,
                 bin_widths=widths,
-                planet_sky_positions=np.array([
-                    [(1.0 * u.au / distance).decompose().value, 0.0]
-                ]) * u.rad,
+                planet_sky_positions=np.array(
+                    [[(1.0 * u.au / distance).decompose().value, 0.0]]
+                )
+                * u.rad,
                 planet_spectral_fluxes=blackbody_flux(
                     wavelengths, 254.0, planet_radius, distance
                 )[None, :],
@@ -122,9 +121,7 @@ class TestLIFESunEarthComparison(unittest.TestCase):
             )
 
         snr = float(np.asarray(result["snr"]).item())
-        time_h = float(
-            result["required_integration_time"].to_value(u.h)[0]
-        )
+        time_h = float(result["required_integration_time"].to_value(u.h)[0])
 
         for label, left_key, right_key in (
             ("Planet", "planet_left", "planet_right"),
@@ -151,18 +148,18 @@ class TestLIFESunEarthComparison(unittest.TestCase):
         noise = planet_left + planet_right
 
         for key in (
-            "stellar_left", "stellar_right",
-            "local_left", "local_right",
-            "exozodi_left", "exozodi_right",
+            "stellar_left",
+            "stellar_right",
+            "local_left",
+            "local_right",
+            "exozodi_left",
+            "exozodi_right",
         ):
             noise = noise + result[key].to_value(unit)
 
         snr_mean_noise = np.sqrt(
             (16.0 * u.day).to_value(u.s)
-            * np.sum(
-                np.mean(chopped**2, axis=0)
-                / np.mean(noise, axis=0)
-            )
+            * np.sum(np.mean(chopped**2, axis=0) / np.mean(noise, axis=0))
         )
 
         print(f"Rotation-averaged SNR: {snr_mean_noise:.6f}")
@@ -175,24 +172,25 @@ class TestLIFESunEarthComparison(unittest.TestCase):
         n_config = result["planet_left"].shape[0]
         n_wavelengths = len(wavelengths)
 
-        signal = result["signal_rates"][0].to_value(rate_unit).reshape(
-            n_config, n_wavelengths
+        signal = (
+            result["signal_rates"][0]
+            .to_value(rate_unit)
+            .reshape(n_config, n_wavelengths)
         )
-        variance = result["noise_variance_rates"][0].to_value(
-            rate_unit
-        ).reshape(n_config, n_wavelengths)
+        variance = (
+            result["noise_variance_rates"][0]
+            .to_value(rate_unit)
+            .reshape(n_config, n_wavelengths)
+        )
 
-        snr2_per_wavelength = (
-            (16 * u.day).to_value(u.s)
-            * np.sum(
-                np.divide(
-                    signal**2,
-                    variance,
-                    out=np.zeros_like(signal),
-                    where=variance > 0,
-                ),
-                axis=0,
-            )
+        snr2_per_wavelength = (16 * u.day).to_value(u.s) * np.sum(
+            np.divide(
+                signal**2,
+                variance,
+                out=np.zeros_like(signal),
+                where=variance > 0,
+            ),
+            axis=0,
         )
 
         snr_reconstructed = np.sqrt(snr2_per_wavelength.sum())
@@ -210,7 +208,7 @@ class TestLIFESunEarthComparison(unittest.TestCase):
             (
                 wavelengths.to_value(u.um),
                 widths.to_value(u.um),
-                np.sqrt(np.mean((planet_left - planet_right)**2, axis=0)),
+                np.sqrt(np.mean((planet_left - planet_right) ** 2, axis=0)),
                 (planet_left + planet_right).mean(axis=0),
                 combined_rate("stellar"),
                 combined_rate("local"),

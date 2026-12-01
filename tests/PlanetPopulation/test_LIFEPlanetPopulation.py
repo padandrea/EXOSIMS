@@ -20,8 +20,7 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "ppop.txt"
         self.header = (
-            "Nuniverse Nstar name ap ep ip Omegap omegap "
-            "AgeomVIS Rp Mp"
+            "Nuniverse Nstar name ap ep ip Omegap omegap " "AgeomVIS Rp Mp"
         ).split()
         self.rows = [
             (0, 0, "STAR_A", 1.0, 0.0, 0.0, 0.0, 0.0, 0.2, 1.0, 1.0),

@@ -404,7 +404,6 @@ class TestLIFETargetList(unittest.TestCase):
             11.25,
         )
 
-
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
         "Requires cached LTC4 catalog",
@@ -413,8 +412,7 @@ class TestLIFETargetList(unittest.TestCase):
         """Initialize physical stellar data without observation-dependent calculations."""
         root = Path(__file__).resolve().parents[2]
         template = (
-            root / "tests" / "TestSupport"
-            / "test-scripts" / "template_minimal.json"
+            root / "tests" / "TestSupport" / "test-scripts" / "template_minimal.json"
         )
         specs = json.loads(template.read_text(encoding="utf-8"))
 

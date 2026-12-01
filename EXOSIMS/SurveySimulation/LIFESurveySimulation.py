@@ -403,9 +403,7 @@ class LIFESurveySimulation(SurveySimulation):
                     return [values[0]] * n_candidates
 
                 if values.shape != (n_candidates,):
-                    raise ValueError(
-                        f"{name} must match candidate count."
-                    )
+                    raise ValueError(f"{name} must match candidate count.")
 
                 return values
 
@@ -414,10 +412,8 @@ class LIFESurveySimulation(SurveySimulation):
             local_zodi = per_candidate(fZ, "fZ")
             exozodi = per_candidate(JEZ, "JEZ")
 
-            wavelengths, bin_widths = (
-                self.OpticalSystem.get_spectral_bins_from_mode(
-                    mode
-                )
+            wavelengths, bin_widths = self.OpticalSystem.get_spectral_bins_from_mode(
+                mode
             )
 
             signal_rows = []
@@ -439,9 +435,7 @@ class LIFESurveySimulation(SurveySimulation):
                 position_angle = context.pop("position_angle")
 
                 if context.get("nEZ") is None:
-                    raise ValueError(
-                        "Reference observations require explicit nEZ."
-                    )
+                    raise ValueError("Reference observations require explicit nEZ.")
 
                 separation = separations[i].to_value(u.rad)
                 angle = position_angle.to_value(u.rad)
@@ -453,32 +447,31 @@ class LIFESurveySimulation(SurveySimulation):
                 ):
                     raise ValueError("Invalid planet sky position.")
 
-                planet_position = np.array(
-                    [
+                planet_position = (
+                    np.array(
                         [
-                            separation * np.cos(angle),
-                            separation * np.sin(angle),
+                            [
+                                separation * np.cos(angle),
+                                separation * np.sin(angle),
+                            ]
                         ]
-                    ]
-                ) * u.rad
-
-                stellar_spectrum = (
-                    TL.blackbody_photon_flux_density(
-                        wavelengths,
-                        TL.Teff[sInd],
-                        TL.radius[sInd],
-                        TL.dist[sInd],
                     )
+                    * u.rad
                 )
 
-                planet_spectrum = (
-                    TL.PlanetPhysicalModel.get_spectrum_from_dmag(
-                        wavelengths,
-                        bin_widths,
-                        stellar_spectrum,
-                        contrasts[i],
-                        temperature,
-                    )
+                stellar_spectrum = TL.blackbody_photon_flux_density(
+                    wavelengths,
+                    TL.Teff[sInd],
+                    TL.radius[sInd],
+                    TL.dist[sInd],
+                )
+
+                planet_spectrum = TL.PlanetPhysicalModel.get_spectrum_from_dmag(
+                    wavelengths,
+                    bin_widths,
+                    stellar_spectrum,
+                    contrasts[i],
+                    temperature,
                 )
 
                 result = self.get_life_detection_metrics(
@@ -495,9 +488,7 @@ class LIFESurveySimulation(SurveySimulation):
                 )
 
                 signal_rows.append(result["signal_rates"])
-                variance_rows.append(
-                    result["noise_variance_rates"]
-                )
+                variance_rows.append(result["noise_variance_rates"])
 
             return (
                 np.concatenate(signal_rows, axis=0),

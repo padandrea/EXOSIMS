@@ -323,18 +323,12 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
         ).to_csv(catalogpath, index=False)
 
         # Use consistent indices for the one-star test catalog.
-        self.write_catalog(
-            [dict(planet, Nstar=0) for planet in self.planets]
-        )
+        self.write_catalog([dict(planet, Nstar=0) for planet in self.planets])
 
         root = Path(__file__).resolve().parents[2]
 
         template = (
-            root
-            / "tests"
-            / "TestSupport"
-            / "test-scripts"
-            / "template_minimal.json"
+            root / "tests" / "TestSupport" / "test-scripts" / "template_minimal.json"
         )
 
         specs = json.loads(template.read_text(encoding="utf-8"))
@@ -399,17 +393,11 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
 
         np.testing.assert_array_equal(su.plan2star, [0])
 
-        np.testing.assert_allclose(
-            su.Rp.to_value(u.earthRad), [1.0]
-        )
+        np.testing.assert_allclose(su.Rp.to_value(u.earthRad), [1.0])
 
-        np.testing.assert_allclose(
-            su.Tp.to_value(u.K), [288.0]
-        )
+        np.testing.assert_allclose(su.Tp.to_value(u.K), [288.0])
 
-        np.testing.assert_allclose(
-            su.WA.to_value(u.arcsec), [0.1]
-        )
+        np.testing.assert_allclose(su.WA.to_value(u.arcsec), [0.1])
 
         # Verify that EXOSIMS loaded the LIFE physical model.
         self.assertEqual(
@@ -485,4 +473,3 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

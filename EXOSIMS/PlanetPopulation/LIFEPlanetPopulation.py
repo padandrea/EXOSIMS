@@ -61,8 +61,16 @@ class LIFEPlanetPopulation(PlanetPopulation):
         # Avoid silently replacing catalog statistics with a different
         # model's occurrence rate, sampling ranges or orbit scaling.
         forbidden = {
-            "eta", "arange", "erange", "Irange", "Orange", "wrange",
-            "prange", "Rprange", "Mprange", "scaleOrbits",
+            "eta",
+            "arange",
+            "erange",
+            "Irange",
+            "Orange",
+            "wrange",
+            "prange",
+            "Rprange",
+            "Mprange",
+            "scaleOrbits",
             "constrainOrbits",
         }
         collision = forbidden.intersection(specs)
@@ -83,8 +91,17 @@ class LIFEPlanetPopulation(PlanetPopulation):
         self.ppop_nstars = int(ppop_nstars)
 
         columns = {
-            "Nuniverse", "Nstar", "name", "ap", "ep", "ip",
-            "Omegap", "omegap", "AgeomVIS", "Rp", "Mp",
+            "Nuniverse",
+            "Nstar",
+            "name",
+            "ap",
+            "ep",
+            "ip",
+            "Omegap",
+            "omegap",
+            "AgeomVIS",
+            "Rp",
+            "Mp",
         }
         observed = {
             column: [np.inf, -np.inf]
@@ -138,9 +155,7 @@ class LIFEPlanetPopulation(PlanetPopulation):
 
         self.ppop_planet_count = count
         self.ppop_nonempty_universes = len(seen_universes)
-        self.ppop_empirical_eta = count / (
-            self.ppop_total_universes * self.ppop_nstars
-        )
+        self.ppop_empirical_eta = count / (self.ppop_total_universes * self.ppop_nstars)
 
         digest = hashlib.sha256()
         with path.open("rb") as stream:

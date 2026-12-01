@@ -354,9 +354,7 @@ class LIFESimulatedUniverse(SimulatedUniverse):
             pInds = np.atleast_1d(pInds)
 
             if pInds.ndim != 1:
-                raise ValueError(
-                    "Planet indices must be one-dimensional."
-                )
+                raise ValueError("Planet indices must be one-dimensional.")
 
             if pInds.size == 0:
                 pInds = np.empty(0, dtype=int)

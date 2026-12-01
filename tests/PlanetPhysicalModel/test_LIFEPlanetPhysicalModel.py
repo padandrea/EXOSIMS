@@ -53,10 +53,7 @@ class TestLIFEPlanetPhysicalModel(unittest.TestCase):
         )
 
         energy_flux = (
-            np.pi
-            * u.sr
-            * radiance
-            * (self.radius / self.distance).decompose() ** 2
+            np.pi * u.sr * radiance * (self.radius / self.distance).decompose() ** 2
         )
 
         photon_energy = (h * c / self.wavelengths).to(u.J)
@@ -119,10 +116,7 @@ class TestLIFEPlanetPhysicalModel(unittest.TestCase):
         for temperature in [0, -100, np.nan]:
             with self.subTest(temperature=temperature):
                 with self.assertRaises(ValueError):
-                    self.get_spectrum(
-                        temperature=temperature * u.K
-                    )
-
+                    self.get_spectrum(temperature=temperature * u.K)
 
     def test_dmag_spectrum_roundtrip(self):
         """Recover a physical spectrum from its thermal contrast."""
@@ -144,9 +138,10 @@ class TestLIFEPlanetPhysicalModel(unittest.TestCase):
         )
 
         ratio = (
-            np.sum(planet * widths, axis=1)
-            / np.sum(star * widths, axis=1)
-        ).decompose().value
+            (np.sum(planet * widths, axis=1) / np.sum(star * widths, axis=1))
+            .decompose()
+            .value
+        )
 
         dMag = -2.5 * np.log10(ratio)
 
@@ -229,9 +224,7 @@ class TestLIFEPlanetPhysicalModel(unittest.TestCase):
             atol=0,
         )
 
-        self.assertFalse(
-            np.allclose(spectra[0].value, spectra[1].value)
-        )
+        self.assertFalse(np.allclose(spectra[0].value, spectra[1].value))
 
 
 if __name__ == "__main__":

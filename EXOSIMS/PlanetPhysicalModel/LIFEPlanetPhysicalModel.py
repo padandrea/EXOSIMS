@@ -51,29 +51,20 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
                 raise ValueError(f"{name} must be one-dimensional.")
 
             if not np.all(np.isfinite(values) & (values > 0)):
-                raise ValueError(
-                    f"{name} must be finite and positive."
-                )
+                raise ValueError(f"{name} must be finite and positive.")
 
         if wavelength_m.size == 0:
             raise ValueError("At least one wavelength is required.")
 
-        if not (
-            temperature_k.shape
-            == radius_m.shape
-            == distance_m.shape
-        ):
+        if not (temperature_k.shape == radius_m.shape == distance_m.shape):
             raise ValueError(
-                "Temperatures, radii, and distances must "
-                "have matching shapes."
+                "Temperatures, radii, and distances must " "have matching shapes."
             )
 
         hc_over_k = (h * c / k_B).to_value(u.m * u.K)
         speed_of_light = c.to_value(u.m / u.s)
 
-        exponent = hc_over_k / (
-            temperature_k[:, None] * wavelength_m[None, :]
-        )
+        exponent = hc_over_k / (temperature_k[:, None] * wavelength_m[None, :])
 
         with np.errstate(over="ignore"):
             photons = (
@@ -121,9 +112,7 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
         ):
             raise ValueError("Invalid spectral bins.")
 
-        stellar_flux = np.atleast_2d(
-            stellar_spectra.to_value(flux_unit)
-        )
+        stellar_flux = np.atleast_2d(stellar_spectra.to_value(flux_unit))
 
         if (
             stellar_flux.ndim != 2
@@ -155,9 +144,7 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
             or temperature_k.shape != (n_candidates,)
             or not np.all(np.isfinite(contrasts))
         ):
-            raise ValueError(
-                "dMag and temperatures must match candidate count."
-            )
+            raise ValueError("dMag and temperatures must match candidate count.")
 
         # Arbitrary reference radius and distance.
         # Both cancel during spectral normalization.
@@ -186,19 +173,11 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
         ):
             raise ValueError("Band-integrated flux must be positive.")
 
-        planet_band_flux = (
-            stellar_band_flux * 10.0 ** (-0.4 * contrasts)
-        )
+        planet_band_flux = stellar_band_flux * 10.0 ** (-0.4 * contrasts)
 
         if not np.all(np.isfinite(planet_band_flux)):
             raise ValueError("Invalid planetary band flux.")
 
-        normalized_template = (
-            template / template_band_flux[:, None]
-        )
+        normalized_template = template / template_band_flux[:, None]
 
-        return (
-            normalized_template
-            * planet_band_flux[:, None]
-            * flux_unit
-        )
+        return normalized_template * planet_band_flux[:, None] * flux_unit
