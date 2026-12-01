@@ -3,6 +3,8 @@
 import tempfile
 import unittest
 from pathlib import Path
+import json
+import pandas as pd
 
 import astropy.units as u
 import numpy as np
@@ -299,6 +301,116 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     su.propag_system(0, dt)
 
+    def test_full_catalog_only_initialization(self):
+        """Initialize LIFE using actual EXOSIMS modules."""
+
+        # Construct a minimal physical stellar catalog.
+        catalogpath = Path(self.temp.name) / "LTC4.csv"
+
+        pd.DataFrame(
+            {
+                "main_id": ["HIP12345"],
+                "coo_ra": [10.0],
+                "coo_dec": [-20.0],
+                "plx_value": [100.0],
+                "dist_st_value": [10.0],
+                "sptype_string": ["G2V"],
+                "teff": [5772.0],
+                "mass_st_value": [1.0],
+                "radius_st_value": [1.0],
+                "binary_flag": [False],
+            }
+        ).to_csv(catalogpath, index=False)
+
+        # Use consistent indices for the one-star test catalog.
+        self.write_catalog(
+            [dict(planet, Nstar=0) for planet in self.planets]
+        )
+
+        root = Path(__file__).resolve().parents[2]
+
+        template = (
+            root
+            / "tests"
+            / "TestSupport"
+            / "test-scripts"
+            / "template_minimal.json"
+        )
+
+        specs = json.loads(template.read_text(encoding="utf-8"))
+
+        # P-Pop determines the population ranges.
+        for key in ("arange", "erange", "prange", "Rprange"):
+            specs.pop(key, None)
+
+        specs["modules"].update(
+            {
+                "StarCatalog": "LIFEStarCatalog",
+                "TargetList": "LIFETargetList",
+                "PlanetPopulation": "LIFEPlanetPopulation",
+                "SimulatedUniverse": "LIFESimulatedUniverse",
+                "OpticalSystem": "LIFEOpticalSystem",
+                "ZodiacalLight": "LIFEZodiacalLight",
+                "Completeness": "LIFECompleteness",
+            }
+        )
+
+        specs["scienceInstruments"] = [
+            {
+                "name": "LIFE-spectrometer",
+                "Rs": 33.3,
+            }
+        ]
+
+        specs["starlightSuppressionSystems"][0]["name"] = "nuller"
+
+        specs["observingModes"] = [
+            {
+                "instName": "LIFE-spectrometer",
+                "systName": "nuller",
+                "LIFE_lambda_min": 4000,
+                "LIFE_lambda_max": 18500,
+                "bandpass_model": "box",
+                "detectionMode": True,
+                "SNR": 5,
+            }
+        ]
+
+        specs.update(
+            catalogpath=str(catalogpath),
+            ppop_catalog=str(self.path),
+            ppop_universe_id=0,
+            ppop_total_universes=3,
+            ppop_nstars=1,
+            catalog_only=True,
+            fillPhotometry=False,
+            fillMissingBandMags=False,
+            filterBinaries=False,
+            optional_filters={},
+            cachedir=self.temp.name,
+            verbose=False,
+        )
+
+        su = LIFESimulatedUniverse(**specs)
+
+        self.assertEqual(su.TargetList.nStars, 1)
+        self.assertEqual(su.nPlans, 1)
+
+        np.testing.assert_array_equal(su.plan2star, [0])
+
+        np.testing.assert_allclose(
+            su.Rp.to_value(u.earthRad), [1.0]
+        )
+
+        np.testing.assert_allclose(
+            su.Tp.to_value(u.K), [288.0]
+        )
+
+        np.testing.assert_allclose(
+            su.WA.to_value(u.arcsec), [0.1]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
+
