@@ -12,10 +12,108 @@ from EXOSIMS.Prototypes.SimulatedUniverse import SimulatedUniverse
 
 
 class LIFESimulatedUniverse(SimulatedUniverse):
-    """LIFE simulated-universe adapter for original P-Pop catalogs.
+    """Load fixed P-Pop planetary systems into EXOSIMS.
 
-    Full EXOSIMS initialization is not yet implemented. The catalog
-    reader can be used independently without sampling new planets.
+        Physical catalog-only initialization is supported; full mission initialization
+        is not yet implemented. Planet properties are not independently resampled.
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        fixedPlanPerStar (int or None):
+            Inherited fixed multiplicity option; unsupported for fixed P-Pop
+            systems.
+        Min (float or None):
+            Inherited minimum mean-anomaly option; unsupported for fixed P-Pop
+            systems.
+        cachedir (str or None):
+            Optional cache directory; None selects the EXOSIMS default.
+        lucky_planets (bool):
+            Inherited lucky-planet configuration.
+        commonSystemPlane (bool):
+            Inherited common-plane resampling option; unsupported for P-Pop.
+        commonSystemPlaneParams (list):
+            Parameters of the inherited common-plane model.
+        commonSystemnEZ (bool):
+            Inherited common system dust-level configuration.
+        fixed_nEZ_val (float or None):
+            Inherited fixed dust-level override; unsupported for P-Pop.
+        ppop_catalog (str or pathlib.Path):
+            Original P-Pop catalog, passed through specs.
+        ppop_universe_id (int):
+            Zero-based universe identifier, passed through specs.
+        ppop_total_universes (int or None):
+            Total generated universe count, passed through specs.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
+
+    Attributes:
+        plan2star (numpy.ndarray):
+            TargetList index of each planet host.
+        nPlans (int):
+            Number of planets.
+        sInds (numpy.ndarray):
+            Unique host star indices.
+        a (astropy.units.Quantity):
+            Semi-major axes.
+        e (numpy.ndarray):
+            Eccentricities.
+        I (astropy.units.Quantity):
+            Inclinations.
+        O (astropy.units.Quantity):
+            Ascending-node longitudes.
+        w (astropy.units.Quantity):
+            Arguments of periapsis.
+        Rp (astropy.units.Quantity):
+            Planet radii.
+        Mp (astropy.units.Quantity):
+            Planet masses.
+        p (numpy.ndarray):
+            Visible geometric albedos.
+        nEZ (numpy.ndarray):
+            Exozodiacal dust levels in zodis.
+        Abond (numpy.ndarray):
+            Bond albedos.
+        AgeomMIR (numpy.ndarray):
+            Mid-infrared geometric albedos.
+        Tp (astropy.units.Quantity):
+            Catalog planet temperatures.
+        nu (astropy.units.Quantity):
+            True anomalies.
+        ppop_r_orbit (astropy.units.Quantity):
+            Original P-Pop orbital radii.
+        ppop_ang_sep (astropy.units.Quantity):
+            Original angular separations.
+        ppop_nstar (numpy.ndarray):
+            Original host indices.
+        ppop_star_name (numpy.ndarray):
+            Original host names.
+        phiIndex (numpy.ndarray):
+            Empty phase-function index array.
+        M0 (astropy.units.Quantity):
+            Initial mean anomalies.
+        AU_div_day (astropy.units.UnitBase):
+            Velocity unit.
+        AU3_div_day2 (astropy.units.UnitBase):
+            Gravitational-parameter unit.
+        mu_AU3_div_day2 (numpy.ndarray):
+            Numerical gravitational parameters in AU3/day2.
+        r (astropy.units.Quantity):
+            Planet position vectors.
+        v (astropy.units.Quantity):
+            Planet velocity vectors.
+        d (astropy.units.Quantity):
+            Planet-star distances.
+        s (astropy.units.Quantity):
+            Projected physical separations.
+        WA (astropy.units.Quantity):
+            Angular working separations.
+        planet_sky_positions (astropy.units.Quantity):
+            Two-dimensional sky offsets in radians.
+        dMag (numpy.ndarray):
+            Unavailable reflected-light contrasts, initialized to NaN.
+        phi (numpy.ndarray):
+            Unavailable reflected-light phase functions, initialized to NaN.
     """
 
     _modtype = "SimulatedUniverse"
@@ -28,21 +126,18 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         planet records. Original Nstar indices are preserved and
         are not yet mapped to filtered EXOSIMS TargetList indices.
 
-        Parameters
-        ----------
-        catalog_path : str or pathlib.Path
-            Original P-Pop text catalog.
-        universe_id : int
-            Zero-based P-Pop universe identifier.
-        total_universes : int, optional
-            Explicit universe count, needed to distinguish an empty
-            universe from an identifier absent from the catalog.
+        Args:
+            catalog_path (str or pathlib.Path):
+                Original P-Pop text catalog.
+            universe_id (int):
+                Zero-based P-Pop universe identifier.
+            total_universes (int or None):
+                Explicit total universe count, including empty universes.
 
-        Returns
-        -------
-        dict
-            Original planet properties with Astropy units, plus
-            reconstructed two-dimensional angular sky positions.
+        Returns:
+            dict:
+                Original planetary properties with Astropy units and reconstructed
+                angular sky positions.
         """
         if isinstance(universe_id, (bool, np.bool_)) or not isinstance(
             universe_id, (int, np.integer)
@@ -105,7 +200,16 @@ class LIFESimulatedUniverse(SimulatedUniverse):
             )
 
         def numeric(column):
-            """Read finite numerical values from the selected rows."""
+            """Read finite numerical values from the selected rows.
+
+            Args:
+                column (str):
+                    Name of the source catalog column.
+
+            Returns:
+                numpy.ndarray:
+                    Finite numerical values from selected rows.
+            """
             data = np.array([float(row[column]) for row in rows])
             if not np.all(np.isfinite(data)):
                 raise ValueError(f"Invalid P-Pop values in {column}.")
@@ -191,7 +295,20 @@ class LIFESimulatedUniverse(SimulatedUniverse):
 
     @staticmethod
     def _orbital_basis(inclination, ascending_node, periapsis):
-        """Return the inertial periapsis and transverse unit vectors."""
+        """Return the inertial periapsis and transverse unit vectors.
+
+        Args:
+            inclination (numpy.ndarray):
+                Orbital inclination angles in radians.
+            ascending_node (numpy.ndarray):
+                Ascending-node angles in radians.
+            periapsis (numpy.ndarray):
+                Arguments of periapsis in radians.
+
+        Returns:
+            tuple[numpy.ndarray, numpy.ndarray]:
+                Periapsis and transverse unit-vector arrays, each shape (n_planets, 3).
+        """
         ci, si = np.cos(inclination), np.sin(inclination)
         co, so = np.cos(ascending_node), np.sin(ascending_node)
         cw, sw = np.cos(periapsis), np.sin(periapsis)
@@ -201,7 +318,13 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         return p, q
 
     def gen_physical_properties(self, **specs):
-        """Populate EXOSIMS planet attributes from one fixed P-Pop universe."""
+        """Populate EXOSIMS planet attributes from one fixed P-Pop universe.
+
+        Args:
+            **specs (dict):
+                P-Pop catalog path, universe identifier, optional total universe count
+                and EXOSIMS settings.
+        """
         path = specs.get("ppop_catalog")
         uid = specs.get("ppop_universe_id")
 
@@ -335,18 +458,16 @@ class LIFESimulatedUniverse(SimulatedUniverse):
     def get_planet_spectra(self, wavelengths, pInds=None):
         """Return thermal photon spectra for selected planets.
 
-        Parameters
-        ----------
-        wavelengths : astropy.units.Quantity
-            Wavelengths with length units.
-        pInds : array-like or int, optional
-            Planet indices. If None, use all planets.
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            pInds (array-like or int or None):
+                Planet indices; None selects all planets.
 
-        Returns
-        -------
-        astropy.units.Quantity
-            Photon flux densities with shape
-            (n_planets, n_wavelengths), in photon/(s m2 um).
+        Returns:
+            astropy.units.Quantity:
+                Photon flux densities, shape (n_planets, n_wavelengths), in photon / (s
+                m2 um).
         """
         if pInds is None:
             pInds = np.arange(self.nPlans, dtype=int)
@@ -375,7 +496,12 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         )
 
     def _update_life_geometry(self, pinds):
-        """Refresh orbital geometry without reflected-light photometry."""
+        """Refresh orbital geometry without reflected-light photometry.
+
+        Args:
+            pinds (array-like):
+                Planet indices whose geometric properties are refreshed.
+        """
         if not len(pinds):
             return
 
@@ -463,7 +589,14 @@ class LIFESimulatedUniverse(SimulatedUniverse):
             )
 
     def propag_system(self, sInd, dt):
-        """Propagate one planetary system using EXOSIMS's Kepler integrator."""
+        """Propagate one planetary system using EXOSIMS's Kepler integrator.
+
+        Args:
+            sInd (int):
+                Index of the target star.
+            dt (astropy.units.Quantity):
+                Elapsed orbital-propagation time.
+        """
         if not isinstance(sInd, (int, np.integer)) or isinstance(
             sInd, (bool, np.bool_)
         ):

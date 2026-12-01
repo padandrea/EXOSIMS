@@ -32,7 +32,16 @@ LTC4_SHA256 = "d9dcbfbf5965a76f22a5980a3e883a91278c84bf35c20f468cfcfbd79e7318f2"
 
 
 def _sha256_file(path):
-    """Calculate the SHA-256 checksum of a file."""
+    """Calculate the SHA-256 checksum of a file.
+
+    Args:
+        path (str or pathlib.Path):
+            File to hash.
+
+    Returns:
+        str:
+            SHA-256 hexadecimal digest.
+    """
     digest = hashlib.sha256()
 
     with Path(path).open("rb") as file:
@@ -43,7 +52,12 @@ def _sha256_file(path):
 
 
 def _validate_pinned_csv(path):
-    """Verify that the catalog matches the pinned P-Pop version."""
+    """Verify that the catalog matches the pinned P-Pop version.
+
+    Args:
+        path (str or pathlib.Path):
+            Catalog file to verify.
+    """
     if _sha256_file(path) != LTC4_SHA256:
         raise ValueError(
             f"LTC4 checksum mismatch: {path}. "
@@ -52,7 +66,16 @@ def _validate_pinned_csv(path):
 
 
 def _default_catalog_path(downloadsdir=None):
-    """Download and cache LTC4, or reuse an existing verified copy."""
+    """Download and cache LTC4, or reuse an existing verified copy.
+
+    Args:
+        downloadsdir (str or pathlib.Path or None):
+            Optional EXOSIMS downloads directory.
+
+    Returns:
+        pathlib.Path:
+            Path to verified pinned LTC4 catalog.
+    """
     path = (
         Path(get_downloads_dir(downloadsdir)) / "LIFE" / LTC4_COMMIT[:12] / "LTC4.csv"
     )
@@ -85,10 +108,66 @@ def _default_catalog_path(downloadsdir=None):
 class LIFEStarCatalog(StarCatalog):
     """Import all LTC4 stars into the EXOSIMS StarCatalog interface.
 
+    Inherited constructor options and attributes are documented in the parent class.
+
     Args:
-        catalogpath: Optional path to an LTC4 CSV file. If omitted,
-            download and cache the pinned P-Pop catalog automatically.
-        **specs: EXOSIMS StarCatalog options.
+        catalogpath (str or pathlib.Path or None):
+            LTC4 CSV path; None downloads and verifies the pinned catalog.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
+
+    Attributes:
+        data (pandas.DataFrame):
+            Original catalog rows.
+        Name (numpy.ndarray):
+            Stellar identifiers.
+        Spec (numpy.ndarray):
+            Catalog spectral types.
+        dist (astropy.units.Quantity):
+            Stellar distances in pc.
+        parx (astropy.units.Quantity):
+            Parallaxes in mas.
+        Teff (astropy.units.Quantity):
+            Effective temperatures in K.
+        radius (astropy.units.Quantity):
+            Stellar radii in solar radii.
+        mass (astropy.units.Quantity):
+            Stellar masses in solar masses.
+        coords (astropy.coordinates.SkyCoord):
+            Catalog coordinates with unmodelled proper motion and radial velocity
+            set to zero.
+        diameter (astropy.units.Quantity):
+            Angular stellar diameters in mas.
+        L (numpy.ndarray):
+            Bolometric luminosity in solar units.
+        binary_flag (numpy.ndarray):
+            Source binary flags.
+        Binary_Cut (numpy.ndarray):
+            Provisional binary-cut flags.
+        Imag (numpy.ndarray):
+            Available I magnitudes, or NaN.
+        Jmag (numpy.ndarray):
+            Available J magnitudes, or NaN.
+        Umag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        Bmag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        Vmag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        Rmag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        Hmag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        Kmag (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        BV (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        MV (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        BC (numpy.ndarray):
+            Unavailable catalog photometry, represented by NaN.
+        catalog_atts (list):
+            Catalog attributes including LIFE physical properties.
 
     Notes:
         No spectral-type, distance, or binary-star selection is applied here.
@@ -103,6 +182,14 @@ class LIFEStarCatalog(StarCatalog):
     """
 
     def __init__(self, catalogpath=None, **specs):
+        """Read the LTC4 stellar catalog and initialize EXOSIMS attributes.
+
+        Args:
+            catalogpath (str or pathlib.Path or None):
+                LTC4 CSV path; None downloads and verifies the pinned catalog.
+            **specs (dict):
+                Configuration passed to the inherited EXOSIMS module.
+        """
         if catalogpath is None:
             path = _default_catalog_path(specs.get("downloadsdir"))
         else:
@@ -141,6 +228,16 @@ class LIFEStarCatalog(StarCatalog):
         self.data = data
 
         def numeric(column):
+            """Convert a catalog column to numeric values.
+
+            Args:
+                column (str):
+                    Catalog column name.
+
+            Returns:
+                numpy.ndarray:
+                    Floating-point values; invalid entries become NaN.
+            """
             return pd.to_numeric(data[column], errors="coerce").to_numpy(dtype=float)
 
         self.Name = data["main_id"].fillna("").to_numpy(dtype=str)

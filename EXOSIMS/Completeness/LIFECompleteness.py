@@ -13,6 +13,16 @@ class LIFECompleteness(Completeness):
     The detection-statistics estimator is implemented first.
     EXOSIMS completeness interfaces remain explicitly unsupported
     until LIFE planet populations and spectral rates are connected.
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        minComp (float):
+            Minimum completeness threshold.
+        cachedir (str or None):
+            Optional cache directory; None selects the EXOSIMS default.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
     """
 
     _modtype = "Completeness"
@@ -26,27 +36,26 @@ class LIFECompleteness(Completeness):
     ):
         """Calculate planet detection times from LIFE spectral rates.
 
-        Parameters
-        ----------
-        signal_rates, noise_variance_rates : astropy.units.Quantity
-            Arrays of shape (n_universes, n_planet_slots, n_channels)
-            with units of 1/s. Channels may contain signed signals.
-        snr_threshold : float
-            Required detection SNR.
-        systematic_rates : astropy.units.Quantity, optional
-            Systematic noise amplitude rates, same shape and units.
+        Args:
+            signal_rates (astropy.units.Quantity):
+                Signed signal rates in 1/s, shape (n_universes, n_planet_slots,
+                n_channels).
+            noise_variance_rates (astropy.units.Quantity):
+                Noise variance rates in 1/s, same shape as signal_rates.
+            snr_threshold (float):
+                Required detection SNR.
+            systematic_rates (astropy.units.Quantity or None):
+                Optional systematic amplitude rates in 1/s, same shape.
 
-        Returns
-        -------
-        astropy.units.Quantity
-            Detection times with shape (n_universes, n_planet_slots).
-            Undetectable planets are represented by positive infinity.
+        Returns:
+            astropy.units.Quantity:
+                Detection times, shape (n_universes, n_planet_slots), in seconds;
+                positive infinity denotes unreachable detection.
 
-        Notes
-        -----
-        Each row represents one simulated universe for one target.
-        Photon rates must already include the appropriate LIFE
-        transmission, rotation, spectral and background calculations.
+        Notes:
+            Each row represents one simulated universe for one target.
+            Photon rates must already include the appropriate LIFE
+            transmission, rotation, spectral and background calculations.
         """
         if not isinstance(signal_rates, u.Quantity):
             raise TypeError("signal_rates must be an Astropy Quantity.")
@@ -94,6 +103,23 @@ class LIFECompleteness(Completeness):
 
         Returns a Quantity of shape (n_universes, max_planets).
         Missing or undetectable planets are represented by +inf.
+
+        Args:
+            survey (LIFESurveySimulation):
+                Object providing get_life_detection_metrics.
+            observing_inputs (dict):
+                Shared observing inputs for one star, excluding planet inputs and
+                integration_time.
+            universes (list or tuple):
+                One dictionary per universe with planet positions, spectra and optional
+                nEZ.
+            observation_time (astropy.units.Quantity):
+                Scalar observation duration.
+
+        Returns:
+            astropy.units.Quantity:
+                Detection times in seconds, shape (n_universes, max_planets), padded
+                with positive infinity.
         """
         if not callable(getattr(survey, "get_life_detection_metrics", None)):
             raise TypeError("survey must provide get_life_detection_metrics.")
@@ -198,20 +224,17 @@ class LIFECompleteness(Completeness):
     def detection_statistics(detection_times, observation_time):
         """Estimate LIFE detection statistics across simulated universes.
 
-        Parameters
-        ----------
-        detection_times : astropy.units.Quantity
-            Shape (n_universes, n_planet_slots).
-            Each row represents one simulated planetary system.
-            Positive infinity represents an absent or undetectable planet.
-        observation_time : astropy.units.Quantity
-            Scalar observing-time budget.
+        Args:
+            detection_times (astropy.units.Quantity):
+                Positive detection times or infinity, shape (n_universes,
+                n_planet_slots).
+            observation_time (astropy.units.Quantity):
+                Finite nonnegative scalar observation budget.
 
-        Returns
-        -------
-        dict
-            Expected detections and probability of at least one detection.
-            All simulated universes have equal statistical weight.
+        Returns:
+            dict:
+                Expected detections and probability of at least one detection; equal
+                weights for universes.
         """
         if not isinstance(detection_times, u.Quantity):
             raise TypeError("detection_times must be an Astropy Quantity.")
@@ -243,7 +266,16 @@ class LIFECompleteness(Completeness):
         }
 
     def target_completeness(self, TL):
-        """Require LIFE-specific planet-population detection calculations."""
+        """Require LIFE-specific planet-population detection calculations.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "LIFE target completeness requires simulated planetary systems "
             "and physically calculated detection times."
@@ -262,17 +294,74 @@ class LIFECompleteness(Completeness):
         C_sp=None,
         TK=None,
     ):
-        """Require LIFE completeness as a function of integration time."""
+        """Require LIFE completeness as a function of integration time.
+
+        Args:
+            intTimes (astropy.units.Quantity):
+                Integration time, scalar or one value per target.
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            C_b (astropy.units.Quantity or None):
+                Optional cached background rate.
+            C_sp (astropy.units.Quantity or None):
+                Optional cached systematic rate.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "LIFE comp_per_intTime requires spectral detection times."
         )
 
     def completeness_update(self, TL, sInds, visits, dt):
-        """Require LIFE-specific revisit completeness."""
+        """Require LIFE-specific revisit completeness.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            visits (array-like):
+                Number of previous visits per target.
+            dt (astropy.units.Quantity):
+                Elapsed time since previous visits.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError("LIFE revisit completeness is not implemented.")
 
     def comp_calc(self, smin, smax, dMag):
-        """Reject the inherited reflected-light completeness calculation."""
+        """Reject the inherited reflected-light completeness calculation.
+
+        Args:
+            smin (numpy.ndarray):
+                Minimum projected separation in AU.
+            smax (numpy.ndarray):
+                Maximum projected separation in AU.
+            dMag (array-like):
+                Limiting delta magnitude.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "LIFE completeness cannot be calculated from "
             "reflected-light separation and dMag alone."
@@ -291,7 +380,36 @@ class LIFECompleteness(Completeness):
         C_sp=None,
         TK=None,
     ):
-        """Require a physical time-dependent LIFE completeness model."""
+        """Require a physical time-dependent LIFE completeness model.
+
+        Args:
+            intTimes (astropy.units.Quantity):
+                Integration time, scalar or one value per target.
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            C_b (astropy.units.Quantity or None):
+                Optional cached background rate.
+            C_sp (astropy.units.Quantity or None):
+                Optional cached systematic rate.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "LIFE completeness time derivatives are not implemented."
         )

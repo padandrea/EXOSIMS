@@ -23,10 +23,50 @@ class LIFETargetList(TargetList):
     No V-band photometry is fabricated, and stellar masses are taken from LTC4.
     Full construction intentionally stops at ``calc_all_JEZ0`` until the LIFE
     observation and completeness interfaces replace reflected-light assumptions.
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        *args (tuple):
+            Positional arguments passed to the inherited constructor.
+        optional_filters (dict or None):
+            Filter options; legacy detection-based filters are disabled.
+        catalog_only (bool):
+            Stop after physical stellar initialization for the incomplete LIFE
+            interface.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
+
+    Attributes:
+        _catalog_only (bool):
+            Whether to use the physical-catalog checkpoint.
+        catalog_atts (list):
+            Names of stored catalog attributes.
+        required_catalog_atts (list):
+            Names of required physical catalog attributes.
+        MsEst (astropy.units.Quantity):
+            Catalog stellar mass estimates in solar masses.
+        MsTrue (astropy.units.Quantity):
+            Copy of the catalog stellar masses.
+        hasKnownPlanet (numpy.ndarray):
+            False-valued flag array in catalog-only mode; no archive query is
+            performed.
     """
 
     def __init__(self, *args, optional_filters=None, catalog_only=False, **specs):
-        """Initialize LIFE stellar properties without legacy detection physics."""
+        """Initialize LIFE stellar properties without legacy detection physics.
+
+        Args:
+            *args (tuple):
+                Positional arguments passed to the inherited constructor.
+            optional_filters (dict or None):
+                Filter options; legacy detection-based filters are disabled.
+            catalog_only (bool):
+                Stop after physical stellar initialization for the incomplete LIFE
+                interface.
+            **specs (dict):
+                Configuration passed to the inherited EXOSIMS module.
+        """
         filters = {} if optional_filters is None else dict(optional_filters)
 
         for name in ("outside_IWA_filter", "completeness_filter"):
@@ -112,7 +152,12 @@ class LIFETargetList(TargetList):
                 self.catalog_atts.append(name)
 
     def genStarCatalogHex(self):
-        """Separate LIFE blackbody caches from legacy optical-template caches."""
+        """Separate LIFE blackbody caches from legacy optical-template caches.
+
+        Returns:
+            str:
+                LIFE-prefixed stellar catalog cache identifier.
+        """
         return f"LIFE_BB_v1_{super().genStarCatalogHex()}"
 
     @staticmethod
@@ -121,18 +166,20 @@ class LIFETargetList(TargetList):
 
         Implements F_lambda = pi B_lambda(T) (R/d)^2, expressed in photons.
 
-        Parameters
-        ----------
-        wavelengths : astropy.units.Quantity
-            One-dimensional wavelengths with length units.
-        temperatures, radii, distances : astropy.units.Quantity
-            Equal-length, one-dimensional arrays in K, length, and length.
+        Args:
+            wavelengths (astropy.units.Quantity):
+                One-dimensional wavelengths in length units.
+            temperatures (astropy.units.Quantity):
+                Stellar temperatures in K.
+            radii (astropy.units.Quantity):
+                Stellar radii.
+            distances (astropy.units.Quantity):
+                Stellar distances; stellar arrays must have matching shapes.
 
-        Returns
-        -------
-        astropy.units.Quantity
-            Array with shape (n_stars, n_wavelengths) and units
-            photon / (s m2 m).
+        Returns:
+            astropy.units.Quantity:
+                Photon flux density, shape (n_stars, n_wavelengths), in photon / (s m2
+                m).
         """
         wavelength_m = np.atleast_1d(wavelengths.to_value(u.m))
         temperature_k = np.atleast_1d(temperatures.to_value(u.K))
@@ -176,6 +223,17 @@ class LIFETargetList(TargetList):
         Uses the physical LTC4 stellar parameters, not optical magnitudes.
         The instrument bandpass is applied over the explicitly configured LIFE
         wavelength interval (specified in nanometres in the observing mode).
+
+        Args:
+            sInds (array-like):
+                Target indices.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            astropy.units.Quantity:
+                Band-integrated stellar photon flux in photon / (s m2), one value per
+                requested target.
         """
         sInds = np.atleast_1d(np.asarray(sInds, dtype=int))
         if np.any((sInds < 0) | (sInds >= self.nStars)):
@@ -235,7 +293,14 @@ class LIFETargetList(TargetList):
         return self.star_fluxes[mode["hex"]][sInds]
 
     def calc_all_JEZ0(self):
-        """Prevent the inherited visible-light exozodi prescription being used."""
+        """Prevent the inherited visible-light exozodi prescription being used.
+
+        Raises:
+            NotImplementedError:
+                Full LIFE background initialization is not implemented.
+            _CatalogOnlyReady:
+                Signals the intentional catalog-only initialization checkpoint.
+        """
         if getattr(self, "_catalog_only", False):
             raise _CatalogOnlyReady()
         raise NotImplementedError(
@@ -247,7 +312,12 @@ class LIFETargetList(TargetList):
         )
 
     def calc_saturation_and_intCutoff_vals(self):
-        """Prevent inherited reflected-light detection-limit calculations."""
+        """Prevent inherited reflected-light detection-limit calculations.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "LIFE-specific detection limits require observation-dependent "
             "spectral signal and noise rates, not inherited reflected-light "

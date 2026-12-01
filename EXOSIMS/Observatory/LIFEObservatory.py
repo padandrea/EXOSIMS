@@ -16,23 +16,50 @@ class LIFEObservatory(ObservatoryL2Halo):
     Collector ordering matches the double-Bracewell phase convention:
     (-x, -y), (-x, +y), (+x, -y), (+x, +y).
 
+    Inherited constructor options and attributes are documented in the parent class.
+
     Args:
         nulling_baseline (float or astropy.units.Quantity):
-            Default short baseline, in metres for unitless inputs.
+            Default short baseline; unitless inputs are metres.
         baseline_ratio (float):
             Default imaging-to-nulling baseline ratio.
         nulling_baseline_range (tuple or None):
-            Inclusive (minimum, maximum) permitted nulling baseline.
-            Unitless endpoints are interpreted in metres.
-            Defaults to (10, 100) m. Set None to disable the constraint.
+            Inclusive short-baseline bounds, metres for unitless inputs; None
+            disables the constraint.
+        imaging_baseline_range (tuple or None):
+            Inclusive imaging-baseline bounds, metres for unitless inputs; None
+            disables the constraint.
         **specs (dict):
-            Configuration passed to ObservatoryL2Halo. Settling time defaults
-            to zero because a LIFE-specific overhead is not yet calibrated.
+            Parent ObservatoryL2Halo configuration; settling time defaults to zero
+            pending calibration.
+
+    Attributes:
+        nulling_baseline (astropy.units.Quantity):
+            Default short baseline in metres.
+        baseline_ratio (float):
+            Imaging-to-nulling baseline ratio.
+        imaging_baseline (astropy.units.Quantity):
+            Default long baseline in metres.
+        nulling_baseline_range (tuple or None):
+            Validated short-baseline bounds.
+        imaging_baseline_range (tuple or None):
+            Validated long-baseline bounds.
     """
 
     @staticmethod
     def _positive_length(value: float | u.Quantity, name: str) -> u.Quantity:
-        """Convert a scalar length to metres and require a finite positive value."""
+        """Convert a scalar length to metres and require a finite positive value.
+
+        Args:
+            value (float or astropy.units.Quantity):
+                Scalar length, metres for unitless input.
+            name (str):
+                Parameter name for error messages.
+
+        Returns:
+            astropy.units.Quantity:
+                Finite positive length in metres.
+        """
         if isinstance(value, u.Quantity):
             try:
                 length = value.to(u.m)
@@ -53,7 +80,16 @@ class LIFEObservatory(ObservatoryL2Halo):
 
     @staticmethod
     def _positive_ratio(value: float) -> float:
-        """Validate a positive, dimensionless baseline ratio."""
+        """Validate a positive, dimensionless baseline ratio.
+
+        Args:
+            value (float):
+                Dimensionless ratio.
+
+        Returns:
+            float:
+                Finite positive ratio.
+        """
         if not isinstance(value, Real) or isinstance(value, bool):
             raise TypeError("baseline_ratio must be a real scalar.")
         ratio = float(value)
@@ -67,7 +103,18 @@ class LIFEObservatory(ObservatoryL2Halo):
         bounds: tuple[float | u.Quantity, float | u.Quantity] | None,
         name: str,
     ) -> tuple[u.Quantity, u.Quantity] | None:
-        """Validate an optional inclusive interval of physical lengths."""
+        """Validate an optional inclusive interval of physical lengths.
+
+        Args:
+            bounds (tuple or None):
+                Inclusive length endpoints, or None.
+            name (str):
+                Parameter name for error messages.
+
+        Returns:
+            tuple or None:
+                Validated lower and upper lengths in metres, or None.
+        """
         if bounds is None:
             return None
         if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
@@ -91,7 +138,23 @@ class LIFEObservatory(ObservatoryL2Halo):
         ) = None,
         **specs,
     ) -> None:
-        """Configure the array, validate allowed baselines, and initialize L2."""
+        """Configure the array, validate allowed baselines, and initialize L2.
+
+        Args:
+            nulling_baseline (float or astropy.units.Quantity):
+                Default short baseline; unitless inputs are metres.
+            baseline_ratio (float):
+                Default imaging-to-nulling baseline ratio.
+            nulling_baseline_range (tuple or None):
+                Inclusive short-baseline bounds, metres for unitless inputs; None
+                disables the constraint.
+            imaging_baseline_range (tuple or None):
+                Inclusive imaging-baseline bounds, metres for unitless inputs; None
+                disables the constraint.
+            **specs (dict):
+                Parent ObservatoryL2Halo configuration; settling time defaults to zero
+                pending calibration.
+        """
         baseline = self._positive_length(nulling_baseline, "nulling_baseline")
         ratio = self._positive_ratio(baseline_ratio)
         imaging_baseline = ratio * baseline

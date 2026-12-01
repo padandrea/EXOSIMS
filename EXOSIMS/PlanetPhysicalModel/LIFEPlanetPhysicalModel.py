@@ -8,7 +8,18 @@ from EXOSIMS.Prototypes.PlanetPhysicalModel import PlanetPhysicalModel
 
 
 class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
-    """Planet physical model providing thermal photon spectra."""
+    """Planet physical model providing thermal photon spectra.
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        cachedir (str or None):
+            Optional cache directory; None selects the EXOSIMS default.
+        whichPlanetPhaseFunction (str):
+            Inherited reflected-light phase-function selector.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
+    """
 
     @staticmethod
     def get_thermal_spectrum(
@@ -19,22 +30,20 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
     ):
         """Calculate blackbody photon flux densities at the observer.
 
-        Parameters
-        ----------
-        wavelengths : astropy.units.Quantity
-            Wavelengths with length units.
-        temperatures : astropy.units.Quantity
-            Planetary temperatures.
-        radii : astropy.units.Quantity
-            Planetary radii.
-        distances : astropy.units.Quantity
-            Observer-to-planet distances.
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Wavelengths with length units.
+            temperatures (astropy.units.Quantity):
+                Planet temperatures in K.
+            radii (astropy.units.Quantity):
+                Planet radii.
+            distances (astropy.units.Quantity):
+                Observer-to-planet distances.
 
-        Returns
-        -------
-        astropy.units.Quantity
-            Photon flux densities with shape
-            (n_planets, n_wavelengths), in photon/(s m2 um).
+        Returns:
+            astropy.units.Quantity:
+                Photon flux densities, shape (n_planets, n_wavelengths), in photon / (s
+                m2 um).
         """
         wavelength_m = np.atleast_1d(wavelengths.to_value(u.m))
         temperature_k = np.atleast_1d(temperatures.to_value(u.K))
@@ -98,6 +107,23 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
 
         Returns photon flux densities with shape
         (n_candidates, n_wavelengths).
+
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            stellar_spectra (astropy.units.Quantity):
+                Stellar photon spectra, one row per candidate, in photon / (s m2 um).
+            dMag (float or array-like):
+                Band-integrated planet/star photon-flux contrast in magnitudes.
+            temperatures (astropy.units.Quantity):
+                Blackbody temperatures in K, scalar or one per candidate.
+
+        Returns:
+            astropy.units.Quantity:
+                Planetary photon flux densities, shape (n_candidates, n_wavelengths), in
+                photon / (s m2 um).
         """
         flux_unit = u.photon / (u.s * u.m**2 * u.um)
 

@@ -13,14 +13,118 @@ from EXOSIMS.Prototypes.OpticalSystem import OpticalSystem
 class LIFEOpticalSystem(OpticalSystem):
     """LIFE mid-infrared nulling interferometer optical system.
 
+    Inherited constructor options and attributes are documented in the parent class.
+
     Args:
+        obscurFac (float):
+            Fraction of the primary aperture obscured.
+        shapeFac (float):
+            Primary aperture shape factor.
+        pupilDiam (float):
+            Single collector pupil diameter in metres.
+        intCutoff (float):
+            Maximum integration time in days.
+        scienceInstruments (list[dict]):
+            Science instrument definitions.
+        QE (float):
+            Default detector quantum efficiency.
+        optics (float):
+            Default science-instrument optical transmission.
+        FoV (float):
+            Inherited instrument half field of view in arcseconds.
+        pixelNumber (float):
+            Default detector pixels across one axis.
+        pixelSize (float):
+            Detector pixel pitch in metres.
+        pixelScale (float):
+            Pixel angular scale in arcseconds.
+        sread (float):
+            Default inherited read-noise parameter.
+        idark (float):
+            Default dark current in electrons per pixel per second.
+        texp (float):
+            Default exposure duration in seconds.
+        Rs (float):
+            Default nominal spectral resolving power.
+        lenslSamp (float):
+            Default lenslet sampling.
+        starlightSuppressionSystems (list[dict]):
+            Starlight suppression system definitions.
+        lam (float):
+            Default central wavelength in nm.
+        BW (float):
+            Default fractional bandwidth.
+        occ_trans (float):
+            Inherited default starlight-suppression transmission.
+        core_thruput (float):
+            Inherited default core throughput.
+        core_contrast (float):
+            Inherited default core contrast.
+        contrast_floor (float or None):
+            Inherited optional absolute contrast floor.
+        core_platescale (float or None):
+            Inherited default core plate scale.
+        core_platescale_units (str or None):
+            Inherited optional core plate-scale units.
+        input_angle_units (str or None):
+            Default units for angular input tables.
+        ohTime (float):
+            Default observation overhead in days.
+        observingModes (list[dict] or None):
+            Observing-mode definitions including LIFE options.
+        SNR (float):
+            Default required signal-to-noise ratio.
+        timeMultiplier (float):
+            Inherited observing-mode time multiplier.
+        IWA (float):
+            Inherited default inner working angle.
+        OWA (float):
+            Inherited default outer working angle.
+        stabilityFact (float):
+            Inherited stability factor.
+        cachedir (str or None):
+            Optional cache directory; None selects the EXOSIMS default.
+        koAngles_Sun (list[float]):
+            Sun keepout angle bounds in degrees.
+        koAngles_Earth (list[float]):
+            Earth keepout angle bounds in degrees.
+        koAngles_Moon (list[float]):
+            Moon keepout angle bounds in degrees.
+        koAngles_Small (list[float]):
+            Other-body keepout angle bounds in degrees.
+        binaryleakfilepath (str or None):
+            Optional inherited binary leakage file.
+        texp_flag (bool):
+            Inherited exposure-time calculation option.
+        bandpass_model (str):
+            Default instrument bandpass model.
+        bandpass_step (float):
+            Default box-bandpass sample step in nm.
+        use_core_thruput_for_ez (bool):
+            Inherited exozodi throughput option.
+        csv_angsep_colname (str):
+            Default angular separation column in CSV inputs.
         **specs (dict):
-            EXOSIMS OpticalSystem configuration parameters.
+            Configuration passed to the inherited EXOSIMS module.
+
+    Attributes:
+        life_rate_provider (callable):
+            Externally attached provider of candidate-by-channel signal, variance
+            and optional systematic rates.
+        observingModes (list):
+            Parsed observing modes including LIFE spectral and background options.
+        allowed_observingMode_kws (list):
+            Recognized observing-mode configuration keys.
     """
 
     @property
     def total_collecting_area(self) -> u.Quantity:
-        """Return the combined collecting area of four LIFE collectors."""
+        """Return the combined collecting area of four LIFE collectors.
+
+        Returns:
+            astropy.units.Quantity:
+                Combined collecting area of four collectors.
+        """
         return 4.0 * self.pupilArea
 
     # ================================================================
@@ -30,7 +134,18 @@ class LIFEOpticalSystem(OpticalSystem):
 
     @staticmethod
     def get_life_local_zodi_method(mode, background):
-        """Resolve local-zodi integration independently of exozodi."""
+        """Resolve local-zodi integration independently of exozodi.
+
+        Args:
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            background (str):
+                Configured background integration family.
+
+        Returns:
+            str:
+                Local-zodi method: grid, hankel_linear or analytic.
+        """
         method = mode.get(
             "LIFE_local_zodi_method",
             "grid" if background == "grid" else "hankel_linear",
@@ -51,7 +166,17 @@ class LIFEOpticalSystem(OpticalSystem):
 
     @staticmethod
     def get_life_background_configuration(mode):
-        """Resolve integration settings while preserving legacy defaults."""
+        """Resolve integration settings while preserving legacy defaults.
+
+        Args:
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            tuple[str, str, int, int]:
+                Background family, exozodi method, local radial sample count and exozodi
+                sample count.
+        """
         method = mode.get("LIFE_exozodi_method")
 
         background = mode.get(
@@ -438,7 +563,16 @@ class LIFEOpticalSystem(OpticalSystem):
         return centers * u.m, widths * u.m
 
     def get_spectral_bins_from_mode(self, mode: dict) -> tuple[u.Quantity, u.Quantity]:
-        """Calculate wavelength bins from an EXOSIMS observing mode."""
+        """Calculate wavelength bins from an EXOSIMS observing mode.
+
+        Args:
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Spectral-bin centers and widths in metres.
+        """
         if "spec" not in mode["inst"]["name"].lower():
             raise ValueError("Spectral binning requires a spectrometer.")
 
@@ -888,7 +1022,27 @@ class LIFEOpticalSystem(OpticalSystem):
         ring_fluxes,
         mode,
     ):
-        """Analytical photon rates for FoV-truncated circular thin rings."""
+        """Analytical photon rates for FoV-truncated circular thin rings.
+
+        Args:
+            collector_positions (astropy.units.Quantity):
+                Projected collector coordinates (4, 2) in metres.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            ring_radii (astropy.units.Quantity):
+                Angular ring radii, shape (n_rings, n_wavelengths).
+            ring_fluxes (astropy.units.Quantity):
+                Integrated ring photon flux densities, same shape, in photon / (s m2
+                um).
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Left and right count rates in 1/s, shape (1, n_wavelengths).
+        """
         if (
             mode.get("LIFE_fov_boundary", "square") != "circle"
             or mode.get("LIFE_fov_taper", "none") != "none"
@@ -987,6 +1141,22 @@ class LIFEOpticalSystem(OpticalSystem):
         with x = pi b / D and the limiting value 1 at b = 0.
 
         No radial or angular numerical integration is required.
+
+        Args:
+            collector_positions (astropy.units.Quantity):
+                Projected collector coordinates (4, 2) in metres.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            spectral_radiance (astropy.units.Quantity):
+                Uniform background Photon spectral radiance in photon / (s m2 um sr).
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Left and right count rates in 1/s, shape (1, n_wavelengths).
         """
         if (
             mode.get("LIFE_fov_boundary", "square") != "circle"
@@ -1087,6 +1257,25 @@ class LIFEOpticalSystem(OpticalSystem):
         The first radial sample may be nonzero. In that case,
         the source is assumed to have zero radiance inside that
         radius, with the first sample giving the outer-side limit.
+
+        Args:
+            collector_positions (astropy.units.Quantity):
+                Projected collector coordinates (4, 2) in metres.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            radial_angles (astropy.units.Quantity):
+                One-dimensional radial angular samples.
+            radial_radiance (astropy.units.Quantity):
+                Radial photon spectral radiance, shape (n_radial, n_wavelengths), in
+                photon / (s m2 um sr).
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Left and right count rates in 1/s, shape (1, n_wavelengths).
         """
         if (
             mode.get("LIFE_fov_taper", "none") != "none"
@@ -1449,6 +1638,20 @@ class LIFEOpticalSystem(OpticalSystem):
         spectral_shape = (n_rotations, n_wavelengths)
 
         def check_rate(name, rate, expected_shape):
+            """Validate a rate array and return its numerical values.
+
+            Args:
+                name (str):
+                    Rate name for error messages.
+                rate (astropy.units.Quantity):
+                    Rate to validate.
+                expected_shape (tuple):
+                    Required shape.
+
+            Returns:
+                numpy.ndarray:
+                    Validated numerical rate values in inverse seconds.
+            """
             if not isinstance(rate, u.Quantity):
                 raise TypeError(f"{name} must be a Quantity.")
 
@@ -1558,7 +1761,7 @@ class LIFEOpticalSystem(OpticalSystem):
         Args:
             signal_rates (astropy.units.Quantity):
                 Phase-chopped planet signal rates in 1/s.
-                The final axis represents wavelength.
+                The final axis represents independent measurement channels.
             noise_variance_rates (astropy.units.Quantity):
                 Photon and detector noise-variance rates in 1/s,
                 with the same shape as signal_rates.
@@ -1570,7 +1773,7 @@ class LIFEOpticalSystem(OpticalSystem):
 
         Returns:
             float or numpy.ndarray:
-                Dimensionless SNR, summed over the spectral axis.
+                Dimensionless SNR, summed over the channel axis.
                 Leading dimensions are preserved.
 
         Notes:
@@ -1663,7 +1866,7 @@ class LIFEOpticalSystem(OpticalSystem):
         Args:
             signal_rates (astropy.units.Quantity):
                 Phase-chopped planet signal rates in 1/s.
-                The final axis represents wavelength.
+                The final axis represents independent measurement channels.
             noise_variance_rates (astropy.units.Quantity):
                 Photon and detector noise-variance rates in 1/s.
                 Must be positive wherever the signal is nonzero.
@@ -1773,6 +1976,16 @@ class LIFEOpticalSystem(OpticalSystem):
 
             # General case: numerically invert the SNR equation.
             def residual(time):
+                """Evaluate the scalar integration-time root residual.
+
+                Args:
+                    time (float):
+                        Trial exposure duration in seconds.
+
+                Returns:
+                    float:
+                        Trial squared SNR minus required squared SNR.
+                """
                 if time == 0:
                     return -target_squared
 
@@ -1815,10 +2028,30 @@ class LIFEOpticalSystem(OpticalSystem):
         instance. It receives the standard EXOSIMS observation
         arguments and returns the spectral rates.
 
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            dMag (float or array-like):
+                Band-integrated planet/star photon-flux contrast in magnitudes.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
         Returns:
-            tuple:
-                Signal, noise-variance, and systematic rates in 1/s,
-                each shaped (n_candidates, n_channels).
+            tuple[astropy.units.Quantity, astropy.units.Quantity, astropy.units.Quantity]:
+                Signal, variance and systematic rates in 1/s, each shape (n_candidates,
+                n_channels).
 
         Notes:
             The provider is responsible for constructing the
@@ -1918,6 +2151,33 @@ class LIFEOpticalSystem(OpticalSystem):
 
         The mapping preserves the spectral SNR for all positive
         integration times when systematic rates are zero.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            dMag (float or array-like):
+                Band-integrated planet/star photon-flux contrast in magnitudes.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            returnExtra (bool):
+                Request extra per-source rates; True is not supported.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity, astropy.units.Quantity]:
+                SNR-equivalent signal, total variance and zero systematic rates in 1/s,
+                one value per candidate.
         """
         if returnExtra:
             raise NotImplementedError(
@@ -1965,6 +2225,30 @@ class LIFEOpticalSystem(OpticalSystem):
 
         Preserves the EXOSIMS method signature while using
         the LIFE spectral matched-filter calculation directly.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            dMag (float or array-like):
+                Band-integrated planet/star photon-flux contrast in magnitudes.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
+        Returns:
+            astropy.units.Quantity:
+                Required integration times in days, NaN for unreachable SNR thresholds.
         """
         signal, variance, systematic = self._get_life_spectral_rates(
             TL, sInds, fZ, JEZ, dMag, WA, mode, TK
@@ -2002,9 +2286,35 @@ class LIFEOpticalSystem(OpticalSystem):
         The spectral template can initially be a blackbody and later
         be replaced by an atmospheric spectrum.
 
+        Args:
+            intTimes (astropy.units.Quantity):
+                Integration time, scalar or one value per target.
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            C_b (astropy.units.Quantity or None):
+                Cached scalar background rate; unsupported for LIFE spectral inversion.
+            C_sp (astropy.units.Quantity or None):
+                Cached scalar systematic rate; unsupported for LIFE spectral inversion.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+            analytic_only (bool):
+                Request an analytic solution; True is unsupported.
+
         Returns:
             numpy.ndarray:
-                Limiting dMag for each target. NaN if unreachable.
+                Limiting thermal contrast per target in magnitudes; NaN if unreachable.
         """
         if analytic_only:
             raise NotImplementedError("LIFE uses numerical spectral dMag inversion.")
@@ -2039,7 +2349,16 @@ class LIFEOpticalSystem(OpticalSystem):
         safe_times = np.where(valid, times, 1.0)
 
         def evaluate_snr(dmags):
-            """Evaluate LIFE SNR for a trial dMag at each target."""
+            """Evaluate LIFE SNR for a trial dMag at each target.
+
+            Args:
+                dmags (numpy.ndarray):
+                    Trial delta magnitudes, one per target.
+
+            Returns:
+                numpy.ndarray:
+                    Trial spectral SNR per target.
+            """
             signal, variance, systematic = self._get_life_spectral_rates(
                 TL, sInds, fZ, JEZ, dmags, WA, mode, TK
             )
@@ -2121,9 +2440,33 @@ class LIFEOpticalSystem(OpticalSystem):
 
         Uses a centered finite difference of calc_dMag_per_intTime.
 
+        Args:
+            intTimes (astropy.units.Quantity):
+                Integration time, scalar or one value per target.
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            C_b (astropy.units.Quantity or None):
+                Cached scalar background rate; unsupported for LIFE spectral inversion.
+            C_sp (astropy.units.Quantity or None):
+                Cached scalar systematic rate; unsupported for LIFE spectral inversion.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
         Returns:
             astropy.units.Quantity:
-                d(dMag)/dt in 1/s.
+                Derivative of limiting contrast in 1/s; NaN when invalid.
         """
         if not isinstance(intTimes, u.Quantity):
             raise TypeError("intTimes must be an Astropy Quantity.")
@@ -2176,7 +2519,30 @@ class LIFEOpticalSystem(OpticalSystem):
         return np.where(valid, derivative, np.nan) / u.s
 
     def calc_saturation_dMag(self, TL, sInds, fZ, JEZ, WA, mode, TK=None):
-        """Reject an unsupported coronagraphic saturation threshold."""
+        """Reject an unsupported coronagraphic saturation threshold.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties.
+            sInds (array-like):
+                Indices of target stars.
+            fZ (astropy.units.Quantity or None):
+                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                specified.
+            JEZ (astropy.units.Quantity or None):
+                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                when specified.
+            WA (astropy.units.Quantity):
+                Planet angular separation from the host star.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            TK (TimeKeeping or None):
+                Optional mission-time context.
+
+        Raises:
+            NotImplementedError:
+                The LIFE-specific implementation is not available.
+        """
         raise NotImplementedError(
             "No finite LIFE systematic floor is defined; "
             "an inherited contrast-limited saturation dMag "

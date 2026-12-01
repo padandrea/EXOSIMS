@@ -15,6 +15,42 @@ class LIFESurveySimulation(SurveySimulation):
 
     LIFE-specific methods coordinate the Observatory, ZodiacalLight,
     and OpticalSystem modules without duplicating their physics.
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        scriptfile (str or None):
+            Optional EXOSIMS input specification file.
+        ntFlux (int):
+            Number of time intervals for inherited flux calculations.
+        nVisitsMax (int):
+            Maximum number of detection visits per target.
+        charMargin (float):
+            Characterization integration-time margin.
+        dt_max (float):
+            Maximum revisit-window time in days.
+        record_counts_path (str or None):
+            Optional photon-count output path.
+        revisit_wait (float or None):
+            Optional minimum revisit delay in days.
+        nokoMap (bool):
+            Skip keepout-map generation.
+        nofZ (bool):
+            Skip zodiacal-minimum precomputation.
+        cachedir (str or None):
+            Optional cache directory; None selects the EXOSIMS default.
+        defaultAddExoplanetObsTime (bool):
+            Count idle time as exoplanet observing time.
+        find_known_RV (bool):
+            Identify targets with known radial-velocity planets.
+        include_known_RV (str or None):
+            Optional known-planet target list path.
+        make_debug_bird_plots (bool):
+            Enable inherited completeness diagnostic plots.
+        debug_plot_path (str or None):
+            Directory for diagnostic plots.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
     """
 
     @staticmethod
@@ -25,16 +61,15 @@ class LIFESurveySimulation(SurveySimulation):
         """Generate a square sky grid and its pixel solid angles.
 
         Args:
-            half_width:
-                Angular half-width of the square field.
-            pixels_per_axis:
+            half_width (astropy.units.Quantity):
+                Angular half-width of the square grid.
+            pixels_per_axis (int):
                 Number of pixels along each sky axis.
 
         Returns:
-            sky_positions:
-                Angular positions with shape (n_pixels, 2).
-            pixel_solid_angles:
-                Solid angle of each pixel with shape (n_pixels,).
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Sky offsets, shape (n_pixels, 2), in radians; pixel solid angles, shape
+                (n_pixels,), in sr.
 
         Notes:
             This method generates the integration grid only.
@@ -88,38 +123,33 @@ class LIFESurveySimulation(SurveySimulation):
         stellar properties and, when possible, the system's dust level.
 
         Args:
-            sInd:
-                Index of the target star in TargetList.
-            wavelengths:
-                Spectral-bin centers.
-            bin_widths:
-                Spectral-bin widths.
-            sky_positions:
-                Sky-grid angular positions, shape (n_sky, 2).
-            pixel_solid_angles:
-                Sky-pixel solid angles, shape (n_sky,).
-            rotation_angles:
-                Requested array orientations.
-            mode:
-                LIFE observing mode.
-            local_zodi_longitude:
-                Target longitude relative to the Sun, as seen by
-                the observatory.
-            local_zodi_latitude:
+            sInd (int):
+                Index of the target star.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            sky_positions (astropy.units.Quantity):
+                Angular integration grid, shape (n_sky, 2).
+            pixel_solid_angles (astropy.units.Quantity):
+                Solid angles of grid pixels in sr.
+            rotation_angles (astropy.units.Quantity):
+                Projected array rotation angles.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            local_zodi_longitude (astropy.units.Quantity):
+                Solar-relative target longitude.
+            local_zodi_latitude (astropy.units.Quantity):
                 Target ecliptic latitude.
-            nEZ:
-                Exozodiacal dust level. If omitted, use the value
-                from SimulatedUniverse when unambiguous.
-            nulling_baseline:
-                Requested nulling baseline, or the Observatory default.
+            nEZ (float or None):
+                Dust level in zodis; if None, use an unambiguous simulated system level.
+            nulling_baseline (astropy.units.Quantity or None):
+                Observation nulling baseline, or the configured default.
 
         Returns:
-            Dictionary containing:
-                local_left, local_right,
-                exozodi_left, exozodi_right.
-
-            Each rate has units 1/s and shape
-            (n_configurations, n_wavelengths).
+            dict[str, astropy.units.Quantity]:
+                Local and exozodi left/right count rates, each shape (n_configurations,
+                n_wavelengths) in 1/s.
 
         Notes:
             The exozodi is face-on and axisymmetric.
@@ -183,6 +213,16 @@ class LIFESurveySimulation(SurveySimulation):
         reference_positions = positions[0]
 
         def repeat_rotations(rate):
+            """Broadcast rotation-invariant background rates.
+
+            Args:
+                rate (astropy.units.Quantity):
+                    One-configuration background rate.
+
+            Returns:
+                astropy.units.Quantity:
+                    Rate broadcast across requested rotations.
+            """
             return np.broadcast_to(rate.value, (n_rotations, rate.shape[1])) * rate.unit
 
         if local_method != "grid" or ez_method != "grid":
@@ -372,11 +412,47 @@ class LIFESurveySimulation(SurveySimulation):
         angle, explicit exozodi level, and observation geometry.
 
         Actual simulated planet properties are never required.
+
+        Args:
+            reference_context (callable):
+                Maps (TL, sInd, fZ, JEZ, mode, TK) to assumed temperature, position
+                angle, explicit nEZ and observation geometry.
+
+        Returns:
+            callable:
+                Rate provider accepting (TL, sInds, fZ, JEZ, dMag, WA, mode, TK) and
+                returning spectral signal and variance rates.
         """
         if not callable(reference_context):
             raise TypeError("reference_context must be callable.")
 
         def provider(TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
+            """Evaluate hypothetical planets using explicit reference conditions.
+
+            Args:
+                TL (TargetList):
+                    Target list supplying stellar properties.
+                sInds (array-like):
+                    Indices of target stars.
+                fZ (astropy.units.Quantity or None):
+                    Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                    specified.
+                JEZ (astropy.units.Quantity or None):
+                    Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                    when specified.
+                dMag (float or array-like):
+                    Band-integrated planet/star photon-flux contrast in magnitudes.
+                WA (astropy.units.Quantity):
+                    Planet angular separation from the host star.
+                mode (dict):
+                    EXOSIMS observing-mode configuration.
+                TK (TimeKeeping or None):
+                    Optional mission-time context.
+
+            Returns:
+                tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                    Signal and variance rates in 1/s, one row per hypothetical candidate.
+            """
             if TL is not self.TargetList:
                 raise ValueError("TargetList does not match survey.")
 
@@ -394,6 +470,18 @@ class LIFESurveySimulation(SurveySimulation):
             n_candidates = sInds.size
 
             def per_candidate(value, name):
+                """Broadcast scalar reference inputs to candidates.
+
+                Args:
+                    value (array-like or None):
+                        Scalar, vector or None to broadcast.
+                    name (str):
+                        Input name for validation errors.
+
+                Returns:
+                    list or numpy.ndarray:
+                        One value for each candidate.
+                """
                 if value is None:
                     return [None] * n_candidates
 
@@ -524,6 +612,44 @@ class LIFESurveySimulation(SurveySimulation):
         The observing geometry and instrument configuration are supplied
         by the caller. All planets around the selected star are included
         in the photon-noise calculation.
+
+        Args:
+            sInd (int):
+                Index of the target star.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            sky_positions (astropy.units.Quantity):
+                Angular integration grid, shape (n_sky, 2).
+            pixel_solid_angles (astropy.units.Quantity):
+                Solid angles of grid pixels in sr.
+            rotation_angles (astropy.units.Quantity):
+                Projected array rotation angles.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            local_zodi_longitude (astropy.units.Quantity):
+                Solar-relative target longitude.
+            local_zodi_latitude (astropy.units.Quantity):
+                Target ecliptic latitude.
+            integration_time (astropy.units.Quantity):
+                Total observation duration.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per spectral channel and output.
+            nEZ (float or None):
+                Dust level in zodis; if None, use an unambiguous simulated system level.
+            nulling_baseline (astropy.units.Quantity or None):
+                Observation nulling baseline, or the configured default.
+            rotation_fractions (numpy.ndarray or None):
+                Fractions of total exposure assigned to rotations; None uses equal
+                fractions.
+            snr_threshold (float or None):
+                Required detection SNR, or mode SNR when None.
+
+        Returns:
+            dict:
+                Physical photon and noise rates, per-planet SNR, required integration
+                time and planet indices.
         """
         TL = self.TargetList
         SU = self.SimulatedUniverse
@@ -614,6 +740,54 @@ class LIFESurveySimulation(SurveySimulation):
         The supplied total integration time is distributed over rotations.
         Other planets contribute photon noise to each candidate detection.
         This method does not generate spectra or propagate orbits.
+
+        Args:
+            sInd (int):
+                Index of the target star.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            planet_sky_positions (astropy.units.Quantity):
+                Planet angular offsets, shape (n_planets, 2).
+            planet_spectral_fluxes (astropy.units.Quantity):
+                Planet photon flux densities, shape (n_planets, n_wavelengths), in
+                photon / (s m2 um).
+            stellar_angular_radius (astropy.units.Quantity):
+                Apparent angular radius of the star.
+            stellar_spectral_flux (astropy.units.Quantity):
+                Stellar photon flux density per wavelength in photon / (s m2 um).
+            sky_positions (astropy.units.Quantity):
+                Angular integration grid, shape (n_sky, 2).
+            pixel_solid_angles (astropy.units.Quantity):
+                Solid angles of grid pixels in sr.
+            rotation_angles (astropy.units.Quantity):
+                Projected array rotation angles.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            local_zodi_longitude (astropy.units.Quantity):
+                Solar-relative target longitude.
+            local_zodi_latitude (astropy.units.Quantity):
+                Target ecliptic latitude.
+            integration_time (astropy.units.Quantity):
+                Total observation duration.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per spectral channel and output.
+            nEZ (float or None):
+                Dust level in zodis; if None, use an unambiguous simulated system level.
+            nulling_baseline (astropy.units.Quantity or None):
+                Observation nulling baseline, or the configured default.
+            rotation_fractions (numpy.ndarray or None):
+                Fractions of total exposure assigned to rotations; None uses equal
+                fractions.
+            snr_threshold (float or None):
+                Required detection SNR, or mode SNR when None.
+
+        Returns:
+            dict:
+                Left/right planet, stellar and background rates, detector rates,
+                spectral signal and variance rates, per-planet SNR and required
+                integration times.
         """
         if not isinstance(planet_sky_positions, u.Quantity):
             raise TypeError("planet_sky_positions must be an Astropy Quantity.")

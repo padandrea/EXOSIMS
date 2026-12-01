@@ -20,10 +20,35 @@ class LIFEZodiacalLight(Mennesson):
 
     Adds the face-on, axisymmetric thermal exozodi prescription
     of Kennedy et al. (2015).
+
+    Inherited constructor options and attributes are documented in the parent class.
+
+    Args:
+        *args (tuple):
+            Positional arguments passed to the inherited constructor.
+        jwst_local_zodi_path (str or pathlib.Path or None):
+            Optional offline JWST radiance-table file.
+        **specs (dict):
+            Configuration passed to the inherited EXOSIMS module.
+
+    Attributes:
+        jwst_local_zodi_path (str or None):
+            Expanded lookup-table path.
+        _jwst_local_zodi_table (numpy.ndarray or None):
+            Lazily loaded, read-only spectral radiance table.
     """
 
     def __init__(self, *args, jwst_local_zodi_path=None, **specs):
-        """Initialize the optional, offline JWST lookup table."""
+        """Initialize the optional, offline JWST lookup table.
+
+        Args:
+            *args (tuple):
+                Positional arguments passed to the inherited constructor.
+            jwst_local_zodi_path (str or pathlib.Path or None):
+                Optional offline JWST radiance-table file.
+            **specs (dict):
+                Configuration passed to the inherited EXOSIMS module.
+        """
         super().__init__(*args, **specs)
 
         self.jwst_local_zodi_path = (
@@ -36,7 +61,12 @@ class LIFEZodiacalLight(Mennesson):
         self._outspec["jwst_local_zodi_path"] = self.jwst_local_zodi_path
 
     def _load_jwst_local_zodi_table(self):
-        """Load and cache a canonical wavelength/longitude/latitude table."""
+        """Load and cache a canonical wavelength/longitude/latitude table.
+
+        Returns:
+            numpy.ndarray:
+                Read-only radiance table of shape (18, 300, 300).
+        """
         if self._jwst_local_zodi_table is None:
 
             if self.jwst_local_zodi_path is None:
@@ -80,6 +110,22 @@ class LIFEZodiacalLight(Mennesson):
         solar-relative longitude. The table represents the static
         minimum-background +/-135 degree observing strategy.
         Spatial lookup follows the original nearest-pixel convention.
+
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            longitude (astropy.units.Quantity):
+                Solar-relative ecliptic longitude.
+            latitude (astropy.units.Quantity):
+                Ecliptic latitude.
+            model (str):
+                Mennesson, darwinsim or jwst model selector (lower-case names).
+            absolute_longitude (astropy.units.Quantity or None):
+                Absolute ecliptic longitude required for the JWST table.
+
+        Returns:
+            astropy.units.Quantity:
+                Local foreground Photon spectral radiance in photon / (s m2 um sr).
         """
         if model not in ("mennesson", "darwinsim", "jwst"):
             raise ValueError("Unknown local-zodi model.")
@@ -181,6 +227,16 @@ class LIFEZodiacalLight(Mennesson):
 
         # Planck photon spectral radiance, in photons / (s m2 um sr).
         def planck_photons(temperature: u.Quantity) -> u.Quantity:
+            """Evaluate the photon form of the Planck function.
+
+            Args:
+                temperature (astropy.units.Quantity):
+                    Blackbody temperature in K.
+
+            Returns:
+                astropy.units.Quantity:
+                    Blackbody photon spectral radiance.
+            """
             exponent = (h * c / (wavelength * k_B * temperature)).decompose().value
             with np.errstate(over="ignore"):
                 return (
@@ -195,7 +251,16 @@ class LIFEZodiacalLight(Mennesson):
     def get_exozodi_inner_radius(
         star_luminosity: float | u.Quantity,
     ) -> u.Quantity:
-        """Return the Kennedy model's inner dust radius in AU."""
+        """Return the Kennedy model's inner dust radius in AU.
+
+        Args:
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
+
+        Returns:
+            astropy.units.Quantity:
+                Inner dust radius in AU.
+        """
         luminosity = (
             float(star_luminosity.to_value(u.Lsun))
             if isinstance(star_luminosity, u.Quantity)
@@ -212,7 +277,18 @@ class LIFEZodiacalLight(Mennesson):
         )
 
     def get_exozodi_inner_angle(self, star_distance, star_luminosity):
-        """Return the angular dust sublimation radius."""
+        """Return the angular dust sublimation radius.
+
+        Args:
+            star_distance (astropy.units.Quantity):
+                Distance to the target star.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
+
+        Returns:
+            astropy.units.Quantity:
+                Inner angular dust radius in radians.
+        """
         distance = star_distance.to_value(u.m)
 
         if np.ndim(distance) != 0 or not np.isfinite(distance) or distance <= 0:
@@ -232,7 +308,29 @@ class LIFEZodiacalLight(Mennesson):
         n_samples,
         spacing="linear",
     ):
-        """Return a boundary-aligned Kennedy radial brightness profile."""
+        """Return a boundary-aligned Kennedy radial brightness profile.
+
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            nEZ (float):
+                Exozodiacal dust level in zodis.
+            star_distance (astropy.units.Quantity):
+                Distance to the target star.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
+            outer_radius (astropy.units.Quantity):
+                Outer angular integration radius.
+            n_samples (int):
+                Number of radial samples, at least three.
+            spacing (str):
+                Linear or logarithmic spacing (linear or log).
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Radial angles in radians and radial spectral radiance in photon / (s m2
+                um sr); empty arrays if outside the dust disk.
+        """
         if spacing not in ("linear", "log"):
             raise ValueError("Invalid radial spacing.")
 
@@ -285,7 +383,27 @@ class LIFEZodiacalLight(Mennesson):
         fov_radii,
         n_rings,
     ):
-        """Approximate Kennedy emission with logarithmic thin rings."""
+        """Approximate Kennedy emission with logarithmic thin rings.
+
+        Args:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            nEZ (float):
+                Exozodiacal dust level in zodis.
+            star_distance (astropy.units.Quantity):
+                Distance to the target star.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
+            fov_radii (astropy.units.Quantity):
+                Angular field-of-view radii, one per wavelength.
+            n_rings (int):
+                Number of logarithmic radial rings, at least three.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Angular radii and integrated ring flux densities in photon / (s m2 um),
+                both shape (n_rings, n_wavelengths), or empty when no dust is visible.
+        """
         if (
             not isinstance(n_rings, (int, np.integer))
             or isinstance(n_rings, (bool, np.bool_))
@@ -309,6 +427,16 @@ class LIFEZodiacalLight(Mennesson):
         flux_unit = u.photon / (u.s * u.m**2 * u.um)
 
         def radiance(radii):
+            """Evaluate the dust radiance at radial positions.
+
+            Args:
+                radii (numpy.ndarray):
+                    Numerical radial angular positions in radians.
+
+            Returns:
+                numpy.ndarray:
+                    Spectral radiance values in photon / (s m2 um sr).
+            """
             sky = np.column_stack((radii, np.zeros_like(radii))) * u.rad
 
             return self.get_exozodi_spectral_radiance(
@@ -363,22 +491,21 @@ class LIFEZodiacalLight(Mennesson):
         """Calculate the thermal radiance of a face-on exozodiacal disk.
 
         Args:
-            sky_positions:
+            sky_positions (astropy.units.Quantity):
                 Sky-plane angular offsets, shape (n_sky, 2).
-            wavelengths:
-                Wavelength-bin centers, shape (n_wavelengths,).
-            nEZ:
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            nEZ (float):
                 Exozodiacal dust level in zodis.
-            star_distance:
+            star_distance (astropy.units.Quantity):
                 Distance to the target star.
-            star_luminosity:
-                Stellar luminosity in solar luminosities, either as
-                a dimensionless float or an Astropy Quantity.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
 
         Returns:
-            Spectral photon radiance with shape
-            (n_sky, n_wavelengths), in
-            photon / (s m2 um sr).
+            astropy.units.Quantity:
+                Thermal spectral radiance, shape (n_sky, n_wavelengths), in photon / (s
+                m2 um sr).
 
         Notes:
             The disk is assumed to be face-on and axisymmetric.
