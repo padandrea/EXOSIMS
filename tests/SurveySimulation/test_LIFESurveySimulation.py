@@ -693,6 +693,71 @@ class TestLIFESurveySimulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no planets"):
             survey.get_life_target_detection_metrics(**empty_inputs)
 
+    def test_independent_optical_system_detection_metrics(self):
+        """Verify that detection physics does not require survey state."""
+        survey, inputs = _detection_case()
+
+        expected = survey.get_life_detection_metrics(**inputs)
+
+        optical_system = survey.OpticalSystem
+
+        collector_positions = survey.Observatory.get_collector_positions(
+            inputs["rotation_angles"],
+            nulling_baseline=inputs.get("nulling_baseline"),
+        )
+
+        zodiacal_rates = survey.get_life_zodiacal_rates(
+            sInd=inputs["sInd"],
+            wavelengths=inputs["wavelengths"],
+            bin_widths=inputs["bin_widths"],
+            sky_positions=inputs["sky_positions"],
+            pixel_solid_angles=inputs["pixel_solid_angles"],
+            rotation_angles=inputs["rotation_angles"],
+            mode=inputs["mode"],
+            local_zodi_longitude=inputs["local_zodi_longitude"],
+            local_zodi_latitude=inputs["local_zodi_latitude"],
+            nEZ=inputs.get("nEZ"),
+            nulling_baseline=inputs.get("nulling_baseline"),
+        )
+
+        del survey
+
+        actual = optical_system.get_life_detection_metrics(
+            collector_positions=collector_positions,
+            wavelengths=inputs["wavelengths"],
+            bin_widths=inputs["bin_widths"],
+            planet_sky_positions=inputs["planet_sky_positions"],
+            planet_spectral_fluxes=inputs["planet_spectral_fluxes"],
+            stellar_angular_radius=inputs["stellar_angular_radius"],
+            stellar_spectral_flux=inputs["stellar_spectral_flux"],
+            zodiacal_rates=zodiacal_rates,
+            mode=inputs["mode"],
+            integration_time=inputs["integration_time"],
+            detector_pixels_per_output=inputs["detector_pixels_per_output"],
+            rotation_fractions=inputs.get("rotation_fractions"),
+            snr_threshold=inputs.get("snr_threshold"),
+        )
+
+        self.assertEqual(actual.keys(), expected.keys())
+
+        for key in expected:
+            with self.subTest(component=key):
+                if isinstance(expected[key], u.Quantity):
+                    self.assertEqual(actual[key].unit, expected[key].unit)
+                    np.testing.assert_allclose(
+                        actual[key].to_value(expected[key].unit),
+                        expected[key].value,
+                        rtol=1e-12,
+                        atol=0,
+                    )
+                else:
+                    np.testing.assert_allclose(
+                        actual[key],
+                        expected[key],
+                        rtol=1e-12,
+                        atol=0,
+                    )
+
     def test_life_detection_metrics_manual_photon_budget(self):
         """Verify the assembled detection signal and photon-noise budget."""
         survey, inputs = _detection_case()

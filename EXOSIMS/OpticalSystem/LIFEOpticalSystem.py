@@ -2021,6 +2021,179 @@ class LIFEOpticalSystem(OpticalSystem):
     # Stage 5 — EXOSIMS compatibility (photon-noise reference)
     # ================================================================
 
+    def get_life_detection_metrics(
+        self,
+        *,
+        collector_positions: u.Quantity,
+        wavelengths: u.Quantity,
+        bin_widths: u.Quantity,
+        planet_sky_positions: u.Quantity,
+        planet_spectral_fluxes: u.Quantity,
+        stellar_angular_radius: u.Quantity,
+        stellar_spectral_flux: u.Quantity,
+        zodiacal_rates: dict,
+        mode: dict,
+        integration_time: u.Quantity,
+        detector_pixels_per_output: float | np.ndarray,
+        rotation_fractions: np.ndarray | None = None,
+        snr_threshold: float | None = None,
+    ) -> dict:
+        """Calculate detection metrics from explicit observation inputs.
+
+        This calculation does not require a SurveySimulation, TargetList,
+        SimulatedUniverse, or initialized Observatory instance.
+
+        Args:
+            collector_positions (astropy.units.Quantity):
+                Collector coordinates, shape (n_rotations, 4, 2).
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            planet_sky_positions (astropy.units.Quantity):
+                Planet angular offsets, shape (n_planets, 2).
+            planet_spectral_fluxes (astropy.units.Quantity):
+                Planet photon flux densities, shape (n_planets, n_wavelengths),
+                in photon / (s m2 um).
+            stellar_angular_radius (astropy.units.Quantity):
+                Apparent stellar angular radius.
+            stellar_spectral_flux (astropy.units.Quantity):
+                Stellar photon flux density in photon / (s m2 um).
+            zodiacal_rates (dict):
+                Local and exozodiacal left/right photon rates in 1/s.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            integration_time (astropy.units.Quantity):
+                Total observation duration.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per spectral channel and output.
+            rotation_fractions (numpy.ndarray or None):
+                Exposure fractions assigned to array rotations.
+            snr_threshold (float or None):
+                Required detection SNR, or mode SNR when None.
+
+        Returns:
+            dict:
+                Component photon rates, detector noise rates, spectral
+                signal and variance rates, SNR and required integration
+                time for each planetary candidate.
+        """
+        if not isinstance(planet_sky_positions, u.Quantity):
+            raise TypeError("planet_sky_positions must be an Astropy Quantity.")
+        if not isinstance(planet_spectral_fluxes, u.Quantity):
+            raise TypeError("planet_spectral_fluxes must be an Astropy Quantity.")
+
+        planet_positions = np.atleast_2d(planet_sky_positions.to(u.rad))
+        planet_fluxes = np.atleast_2d(
+            planet_spectral_fluxes.to(u.photon / (u.s * u.m**2 * u.um))
+        )
+        n_wavelengths = np.atleast_1d(wavelengths).size
+        n_planets = planet_positions.shape[0]
+
+        if (
+            planet_positions.shape != (n_planets, 2)
+            or n_planets == 0
+            or planet_fluxes.shape != (n_planets, n_wavelengths)
+        ):
+            raise ValueError(
+                "Expected planet_sky_positions (n_planets, 2) and "
+                "planet_spectral_fluxes (n_planets, n_wavelengths), "
+                "with at least one planet."
+            )
+
+        # Each planet can have a different thermal spectrum.
+        planet_left_list = []
+        planet_right_list = []
+        for planet_index in range(n_planets):
+            left, right = self.get_planet_photon_rates(
+                collector_positions,
+                wavelengths,
+                bin_widths,
+                planet_positions[planet_index],
+                planet_fluxes[planet_index],
+                mode,
+            )
+            planet_left_list.append(left)
+            planet_right_list.append(right)
+
+        # (n_rotations, n_planets, n_wavelengths)
+        planet_left = np.concatenate(planet_left_list, axis=1)
+        planet_right = np.concatenate(planet_right_list, axis=1)
+
+        stellar_left, stellar_right = self.get_stellar_leakage_rates(
+            collector_positions,
+            wavelengths,
+            bin_widths,
+            stellar_angular_radius,
+            stellar_spectral_flux,
+            mode,
+        )
+
+        dark_rate, read_variance_rate = self.get_detector_noise_rates(
+            wavelengths,
+            detector_pixels_per_output,
+            mode,
+        )
+
+        # Companion planets contribute photon noise but not candidate signal.
+        signal_list = []
+        variance_list = []
+        for planet_index in range(n_planets):
+            background_rates = [
+                (zodiacal_rates["local_left"], zodiacal_rates["local_right"]),
+                (zodiacal_rates["exozodi_left"], zodiacal_rates["exozodi_right"]),
+            ]
+            if n_planets > 1:
+                other_planets = np.arange(n_planets) != planet_index
+                background_rates.append(
+                    (
+                        planet_left[:, other_planets, :].sum(axis=1),
+                        planet_right[:, other_planets, :].sum(axis=1),
+                    )
+                )
+
+            signal, variance = self.assemble_life_signal_noise(
+                planet_left=planet_left[:, planet_index : planet_index + 1, :],
+                planet_right=planet_right[:, planet_index : planet_index + 1, :],
+                stellar_left=stellar_left,
+                stellar_right=stellar_right,
+                background_rates=background_rates,
+                detector_dark_rate=dark_rate,
+                detector_read_variance_rate=read_variance_rate,
+                rotation_fractions=rotation_fractions,
+            )
+            signal_list.append(signal)
+            variance_list.append(variance)
+
+        signal_rates = np.concatenate(signal_list, axis=0)
+        noise_variance_rates = np.concatenate(variance_list, axis=0)
+
+        threshold = mode["SNR"] if snr_threshold is None else snr_threshold
+        snr = self.calc_life_snr(
+            signal_rates,
+            noise_variance_rates,
+            integration_time,
+        )
+        required_time = self.calc_life_int_time(
+            signal_rates,
+            noise_variance_rates,
+            snr_threshold=threshold,
+        )
+
+        return {
+            "planet_left": planet_left,
+            "planet_right": planet_right,
+            "stellar_left": stellar_left,
+            "stellar_right": stellar_right,
+            **zodiacal_rates,
+            "detector_dark_rate": dark_rate,
+            "detector_read_variance_rate": read_variance_rate,
+            "signal_rates": signal_rates,
+            "noise_variance_rates": noise_variance_rates,
+            "snr": snr,
+            "required_integration_time": required_time,
+        }
+
     def _get_life_spectral_rates(self, TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
         """Obtain observation-specific spectral rates.
 
