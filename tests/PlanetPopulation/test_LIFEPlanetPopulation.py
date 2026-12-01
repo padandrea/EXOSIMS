@@ -71,7 +71,14 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         np.testing.assert_allclose(pop.Mprange.to_value(u.earthMass), [1, 5])
         np.testing.assert_allclose(pop.erange, [0, 0.2])
         np.testing.assert_allclose(pop.prange, [0.2, 0.4])
+        np.testing.assert_allclose(pop.Irange.to_value(u.deg), np.rad2deg([0, 1.0]))
+        np.testing.assert_allclose(pop.Orange.to_value(u.deg), np.rad2deg([0, 1.5]))
+        np.testing.assert_allclose(pop.wrange.to_value(u.deg), np.rad2deg([0, 2.0]))
+        np.testing.assert_allclose(pop.rrange.to_value(u.AU), [0.8, 3.6])
+
         self.assertEqual(pop.Irange.unit, u.deg)
+        self.assertEqual(pop.Orange.unit, u.deg)
+        self.assertEqual(pop.wrange.unit, u.deg)
 
     def test_reproducibility_metadata(self):
         """Verify catalog provenance and empirical-range metadata."""
@@ -119,10 +126,24 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
 
     def test_sampling_override_rejected(self):
         """Reject configuration that would change the catalog population."""
-        with self.assertRaisesRegex(ValueError, "sampling overrides"):
-            LIFEPlanetPopulation(**self.specs, eta=0.05)
-        with self.assertRaisesRegex(ValueError, "sampling overrides"):
-            LIFEPlanetPopulation(**self.specs, scaleOrbits=True)
+        overrides = {
+            "eta": 0.05,
+            "arange": [0.1, 10.0],
+            "erange": [0.0, 0.5],
+            "Irange": [0.0, 90.0],
+            "Orange": [0.0, 180.0],
+            "wrange": [0.0, 180.0],
+            "prange": [0.1, 0.6],
+            "Rprange": [0.5, 5.0],
+            "Mprange": [0.1, 10.0],
+            "scaleOrbits": True,
+            "constrainOrbits": True,
+        }
+
+        for name, value in overrides.items():
+            with self.subTest(parameter=name):
+                with self.assertRaisesRegex(ValueError, "sampling overrides"):
+                    LIFEPlanetPopulation(**self.specs, **{name: value})
 
     def test_invalid_star_index_rejected(self):
         """Reject host indices beyond the configured generating-star count."""
