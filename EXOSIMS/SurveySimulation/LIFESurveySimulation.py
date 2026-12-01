@@ -361,6 +361,92 @@ class LIFESurveySimulation(SurveySimulation):
             "exozodi_right": exozodi_right,
         }
 
+    def get_life_target_detection_metrics(
+        self,
+        *,
+        sInd: int,
+        wavelengths: u.Quantity,
+        bin_widths: u.Quantity,
+        sky_positions: u.Quantity,
+        pixel_solid_angles: u.Quantity,
+        rotation_angles: u.Quantity,
+        mode: dict,
+        local_zodi_longitude: u.Quantity,
+        local_zodi_latitude: u.Quantity,
+        integration_time: u.Quantity,
+        detector_pixels_per_output: float | np.ndarray,
+        nEZ: float | None = None,
+        nulling_baseline: u.Quantity | None = None,
+        rotation_fractions: np.ndarray | None = None,
+        snr_threshold: float | None = None,
+    ) -> dict:
+        """Calculate detection metrics from the physical simulated universe.
+
+        Stellar and planetary properties are obtained directly from
+        TargetList and SimulatedUniverse.
+
+        The observing geometry and instrument configuration are supplied
+        by the caller. All planets around the selected star are included
+        in the photon-noise calculation.
+        """
+        TL = self.TargetList
+        SU = self.SimulatedUniverse
+
+        if (
+            not isinstance(sInd, (int, np.integer))
+            or isinstance(sInd, (bool, np.bool_))
+            or sInd < 0
+            or sInd >= len(TL.dist)
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        pInds = np.flatnonzero(SU.plan2star == sInd)
+
+        if pInds.size == 0:
+            raise ValueError("Selected target contains no planets.")
+
+        planet_positions = SU.planet_sky_positions[pInds]
+
+        planet_spectra = SU.get_planet_spectra(
+            wavelengths,
+            pInds=pInds,
+        )
+
+        stellar_radius = TL.diameter[sInd] / 2
+
+        stellar_spectrum = TL.blackbody_photon_flux_density(
+            wavelengths,
+            TL.Teff[sInd],
+            TL.radius[sInd],
+            TL.dist[sInd],
+        )[0].to(u.photon / (u.s * u.m**2 * u.um))
+
+        result = self.get_life_detection_metrics(
+            sInd=sInd,
+            wavelengths=wavelengths,
+            bin_widths=bin_widths,
+            planet_sky_positions=planet_positions,
+            planet_spectral_fluxes=planet_spectra,
+            stellar_angular_radius=stellar_radius,
+            stellar_spectral_flux=stellar_spectrum,
+            sky_positions=sky_positions,
+            pixel_solid_angles=pixel_solid_angles,
+            rotation_angles=rotation_angles,
+            mode=mode,
+            local_zodi_longitude=local_zodi_longitude,
+            local_zodi_latitude=local_zodi_latitude,
+            integration_time=integration_time,
+            detector_pixels_per_output=detector_pixels_per_output,
+            nEZ=nEZ,
+            nulling_baseline=nulling_baseline,
+            rotation_fractions=rotation_fractions,
+            snr_threshold=snr_threshold,
+        )
+
+        result["planet_indices"] = pInds
+
+        return result
+
     def get_life_detection_metrics(
         self,
         *,
