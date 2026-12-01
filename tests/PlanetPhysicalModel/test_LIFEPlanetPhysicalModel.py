@@ -124,5 +124,115 @@ class TestLIFEPlanetPhysicalModel(unittest.TestCase):
                     )
 
 
+    def test_dmag_spectrum_roundtrip(self):
+        """Recover a physical spectrum from its thermal contrast."""
+        wavelengths = np.array([5, 10, 15, 18.5]) * u.um
+        widths = np.array([0.2, 0.3, 0.45, 0.55]) * u.um
+
+        planet = self.model.get_thermal_spectrum(
+            wavelengths,
+            288 * u.K,
+            1 * u.earthRad,
+            10 * u.pc,
+        )
+
+        star = self.model.get_thermal_spectrum(
+            wavelengths,
+            5772 * u.K,
+            1 * u.Rsun,
+            10 * u.pc,
+        )
+
+        ratio = (
+            np.sum(planet * widths, axis=1)
+            / np.sum(star * widths, axis=1)
+        ).decompose().value
+
+        dMag = -2.5 * np.log10(ratio)
+
+        recovered = self.model.get_spectrum_from_dmag(
+            wavelengths,
+            widths,
+            star,
+            dMag,
+            288 * u.K,
+        )
+
+        np.testing.assert_allclose(
+            recovered.to_value(planet.unit),
+            planet.value,
+            rtol=1e-12,
+            atol=0,
+        )
+
+    def test_dmag_flux_scaling(self):
+        """Five additional magnitudes reduce photon flux by 100."""
+        widths = np.full(52, 0.3) * u.um
+
+        stellar_spectrum = self.model.get_thermal_spectrum(
+            self.wavelengths,
+            5772 * u.K,
+            1 * u.Rsun,
+            10 * u.pc,
+        )
+
+        bright = self.model.get_spectrum_from_dmag(
+            self.wavelengths,
+            widths,
+            stellar_spectrum,
+            15.0,
+            288 * u.K,
+        )
+
+        faint = self.model.get_spectrum_from_dmag(
+            self.wavelengths,
+            widths,
+            stellar_spectrum,
+            20.0,
+            288 * u.K,
+        )
+
+        np.testing.assert_allclose(
+            faint.value,
+            bright.value / 100,
+            rtol=1e-12,
+            atol=0,
+        )
+
+    def test_dmag_multiple_temperatures(self):
+        """Temperature changes spectral shape at fixed contrast."""
+        widths = np.full(52, 0.3) * u.um
+
+        stars = self.model.get_thermal_spectrum(
+            self.wavelengths,
+            [5772, 5772] * u.K,
+            [1, 1] * u.Rsun,
+            [10, 10] * u.pc,
+        )
+
+        spectra = self.model.get_spectrum_from_dmag(
+            self.wavelengths,
+            widths,
+            stars,
+            [15.0, 15.0],
+            [200, 500] * u.K,
+        )
+
+        self.assertEqual(spectra.shape, (2, 52))
+
+        band_fluxes = np.sum(spectra * widths, axis=1)
+
+        np.testing.assert_allclose(
+            band_fluxes[0].value,
+            band_fluxes[1].value,
+            rtol=1e-12,
+            atol=0,
+        )
+
+        self.assertFalse(
+            np.allclose(spectra[0].value, spectra[1].value)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

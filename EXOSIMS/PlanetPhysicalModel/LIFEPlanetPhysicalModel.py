@@ -88,3 +88,117 @@ class LIFEPlanetPhysicalModel(PlanetPhysicalModel):
         flux = photons * u.photon / (u.s * u.m**3)
 
         return flux.to(u.photon / (u.s * u.m**2 * u.um))
+
+    def get_spectrum_from_dmag(
+        self,
+        wavelengths,
+        bin_widths,
+        stellar_spectra,
+        dMag,
+        temperatures,
+    ):
+        """Generate thermal spectra for hypothetical planets.
+
+        dMag is defined using the band-integrated planet/star
+        photon flux ratio, before instrument transmission.
+
+        Temperatures determine the spectral shape. The absolute
+        normalization is determined by dMag.
+
+        Returns photon flux densities with shape
+        (n_candidates, n_wavelengths).
+        """
+        flux_unit = u.photon / (u.s * u.m**2 * u.um)
+
+        wavelengths = np.atleast_1d(wavelengths.to(u.um))
+        widths = np.atleast_1d(bin_widths.to_value(u.um))
+
+        if (
+            wavelengths.ndim != 1
+            or wavelengths.size == 0
+            or widths.shape != wavelengths.shape
+            or not np.all(np.isfinite(widths) & (widths > 0))
+        ):
+            raise ValueError("Invalid spectral bins.")
+
+        stellar_flux = np.atleast_2d(
+            stellar_spectra.to_value(flux_unit)
+        )
+
+        if (
+            stellar_flux.ndim != 2
+            or stellar_flux.shape[1] != wavelengths.size
+            or not np.all(np.isfinite(stellar_flux))
+            or np.any(stellar_flux < 0)
+        ):
+            raise ValueError("Invalid stellar spectra.")
+
+        n_candidates = stellar_flux.shape[0]
+
+        contrasts = np.asarray(dMag, dtype=float)
+        temperature_k = np.asarray(
+            temperatures.to_value(u.K),
+            dtype=float,
+        )
+
+        if contrasts.ndim == 0:
+            contrasts = np.full(n_candidates, contrasts)
+
+        if temperature_k.ndim == 0:
+            temperature_k = np.full(
+                n_candidates,
+                temperature_k,
+            )
+
+        if (
+            contrasts.shape != (n_candidates,)
+            or temperature_k.shape != (n_candidates,)
+            or not np.all(np.isfinite(contrasts))
+        ):
+            raise ValueError(
+                "dMag and temperatures must match candidate count."
+            )
+
+        # Arbitrary reference radius and distance.
+        # Both cancel during spectral normalization.
+        template = self.get_thermal_spectrum(
+            wavelengths,
+            temperature_k * u.K,
+            np.ones(n_candidates) * u.earthRad,
+            np.ones(n_candidates) * u.pc,
+        ).to_value(flux_unit)
+
+        stellar_band_flux = np.sum(
+            stellar_flux * widths[None, :],
+            axis=1,
+        )
+
+        template_band_flux = np.sum(
+            template * widths[None, :],
+            axis=1,
+        )
+
+        if (
+            not np.all(np.isfinite(stellar_band_flux))
+            or not np.all(np.isfinite(template_band_flux))
+            or np.any(stellar_band_flux <= 0)
+            or np.any(template_band_flux <= 0)
+        ):
+            raise ValueError("Band-integrated flux must be positive.")
+
+        planet_band_flux = (
+            stellar_band_flux * 10.0 ** (-0.4 * contrasts)
+        )
+
+        if not np.all(np.isfinite(planet_band_flux)):
+            raise ValueError("Invalid planetary band flux.")
+
+        normalized_template = (
+            template / template_band_flux[:, None]
+        )
+
+        return (
+            normalized_template
+            * planet_band_flux[:, None]
+            * flux_unit
+        )
