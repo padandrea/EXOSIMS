@@ -332,6 +332,50 @@ class LIFESimulatedUniverse(SimulatedUniverse):
             ]
         )
 
+    def get_planet_spectra(self, wavelengths, pInds=None):
+        """Return thermal photon spectra for selected planets.
+
+        Parameters
+        ----------
+        wavelengths : astropy.units.Quantity
+            Wavelengths with length units.
+        pInds : array-like or int, optional
+            Planet indices. If None, use all planets.
+
+        Returns
+        -------
+        astropy.units.Quantity
+            Photon flux densities with shape
+            (n_planets, n_wavelengths), in photon/(s m2 um).
+        """
+        if pInds is None:
+            pInds = np.arange(self.nPlans, dtype=int)
+        else:
+            pInds = np.atleast_1d(pInds)
+
+            if pInds.ndim != 1:
+                raise ValueError(
+                    "Planet indices must be one-dimensional."
+                )
+
+            if pInds.size == 0:
+                pInds = np.empty(0, dtype=int)
+
+            if not np.issubdtype(pInds.dtype, np.integer):
+                raise TypeError("Planet indices must be integers.")
+
+            if np.any((pInds < 0) | (pInds >= self.nPlans)):
+                raise IndexError("Planet index outside simulated universe.")
+
+        distances = self.TargetList.dist[self.plan2star[pInds]]
+
+        return self.PlanetPhysicalModel.get_thermal_spectrum(
+            wavelengths=wavelengths,
+            temperatures=self.Tp[pInds],
+            radii=self.Rp[pInds],
+            distances=distances,
+        )
+
     def _update_life_geometry(self, pinds):
         """Refresh orbital geometry without reflected-light photometry."""
         if not len(pinds):

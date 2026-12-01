@@ -348,6 +348,7 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
                 "StarCatalog": "LIFEStarCatalog",
                 "TargetList": "LIFETargetList",
                 "PlanetPopulation": "LIFEPlanetPopulation",
+                "PlanetPhysicalModel": "LIFEPlanetPhysicalModel",
                 "SimulatedUniverse": "LIFESimulatedUniverse",
                 "OpticalSystem": "LIFEOpticalSystem",
                 "ZodiacalLight": "LIFEZodiacalLight",
@@ -409,6 +410,77 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
         np.testing.assert_allclose(
             su.WA.to_value(u.arcsec), [0.1]
         )
+
+        # Verify that EXOSIMS loaded the LIFE physical model.
+        self.assertEqual(
+            type(su.PlanetPhysicalModel).__name__,
+            "LIFEPlanetPhysicalModel",
+        )
+
+        wavelengths = [5, 10, 15, 18.5] * u.um
+
+        # Generate spectra directly from the simulated universe.
+        spectra = su.get_planet_spectra(wavelengths)
+
+        self.assertEqual(spectra.shape, (1, 4))
+
+        flux_unit = u.photon / (u.s * u.m**2 * u.um)
+
+        self.assertEqual(spectra.unit, flux_unit)
+
+        # Compare against explicitly supplied physical parameters.
+        reference = su.PlanetPhysicalModel.get_thermal_spectrum(
+            wavelengths=wavelengths,
+            temperatures=[288] * u.K,
+            radii=[1] * u.earthRad,
+            distances=[10] * u.pc,
+        )
+
+        np.testing.assert_allclose(
+            spectra.to_value(flux_unit),
+            reference.to_value(flux_unit),
+            rtol=1e-12,
+            atol=0,
+        )
+
+        # Verify the previously calculated Earth reference spectrum.
+        np.testing.assert_allclose(
+            spectra.to_value(flux_unit),
+            [[0.05896116, 0.54828055, 0.58982084, 0.49479423]],
+            rtol=1e-6,
+            atol=0,
+        )
+
+        # Verify explicit planet selection.
+        selected = su.get_planet_spectra(
+            wavelengths,
+            pInds=[0],
+        )
+
+        np.testing.assert_allclose(
+            selected.value,
+            spectra.value,
+            rtol=1e-12,
+            atol=0,
+        )
+
+        # Verify empty planet selection.
+        empty = su.get_planet_spectra(
+            wavelengths,
+            pInds=[],
+        )
+
+        self.assertEqual(empty.shape, (0, 4))
+
+        # Reject invalid planet indices.
+        with self.assertRaises(IndexError):
+            su.get_planet_spectra(wavelengths, pInds=[1])
+
+        with self.assertRaises(IndexError):
+            su.get_planet_spectra(wavelengths, pInds=[-1])
+
+        with self.assertRaises(TypeError):
+            su.get_planet_spectra(wavelengths, pInds=[0.5])
 
 
 if __name__ == "__main__":
