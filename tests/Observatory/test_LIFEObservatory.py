@@ -45,6 +45,100 @@ class TestLIFEObservatory(unittest.TestCase):
         cls._cache_dir.cleanup()
         super().tearDownClass()
 
+    def test_independent_collector_geometry(self):
+        """Verify projected geometry without passing an observatory instance."""
+        angles = np.array([0.0, 90.0, 180.0]) * u.deg
+
+        positions = LIFEObservatory.calculate_collector_positions(
+            angles,
+            nulling_baseline=2000 * u.cm,
+            baseline_ratio=3.0,
+            nulling_baseline_range=(10.0, 30.0),
+            imaging_baseline_range=(30.0, 180.0),
+        )
+
+        expected = np.array(
+            [
+                [
+                    [-10.0, -30.0],
+                    [-10.0, 30.0],
+                    [10.0, -30.0],
+                    [10.0, 30.0],
+                ],
+                [
+                    [30.0, -10.0],
+                    [-30.0, -10.0],
+                    [30.0, 10.0],
+                    [-30.0, 10.0],
+                ],
+                [
+                    [10.0, 30.0],
+                    [10.0, -30.0],
+                    [-10.0, 30.0],
+                    [-10.0, -30.0],
+                ],
+            ]
+        )
+
+        self.assertEqual(positions.unit, u.m)
+        self.assertEqual(positions.shape, (3, 4, 2))
+        np.testing.assert_allclose(
+            positions.to_value(u.m),
+            expected,
+            rtol=0,
+            atol=1e-12,
+        )
+
+    def test_independent_and_instance_geometry_agree(self):
+        """Verify identical reference and observation geometry."""
+        observatory = self.bounded_observatory
+        angles = np.array([0.0, 23.0, 60.0, 120.0, 359.0]) * u.deg
+
+        for baseline in (10.0, 14.5, 20.0, 30.0):
+            with self.subTest(baseline=baseline):
+                independent = LIFEObservatory.calculate_collector_positions(
+                    angles,
+                    nulling_baseline=baseline,
+                    baseline_ratio=observatory.baseline_ratio,
+                    nulling_baseline_range=observatory.nulling_baseline_range,
+                    imaging_baseline_range=observatory.imaging_baseline_range,
+                )
+
+                actual = observatory.get_collector_positions(
+                    angles,
+                    nulling_baseline=baseline,
+                )
+
+                self.assertEqual(independent.unit, actual.unit)
+                np.testing.assert_array_equal(
+                    independent.to_value(u.m),
+                    actual.to_value(u.m),
+                )
+
+    def test_independent_geometry_respects_baseline_limits(self):
+        """Ensure reference calculations enforce both baseline constraints."""
+        configuration = {
+            "nulling_baseline": 20.0,
+            "baseline_ratio": 6.0,
+            "nulling_baseline_range": (10.0, 30.0),
+            "imaging_baseline_range": (60.0, 180.0),
+        }
+
+        invalid_configurations = (
+            ({"nulling_baseline": 5.0}, "nulling baseline"),
+            ({"nulling_baseline": 40.0}, "nulling baseline"),
+            ({"baseline_ratio": 2.0}, "imaging baseline"),
+            ({"baseline_ratio": 10.0}, "imaging baseline"),
+        )
+
+        for overrides, message in invalid_configurations:
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, message):
+                    LIFEObservatory.calculate_collector_positions(
+                        0.0 * u.deg,
+                        **{**configuration, **overrides},
+                    )
+
     def test_reference_geometry_and_collector_order(self):
         """Check all four reference coordinates without permitting reordering."""
         observatory = self.observatory

@@ -228,6 +228,64 @@ class LIFEObservatory(ObservatoryL2Halo):
             ValueError:
                 If arguments are invalid or requested baselines exceed limits.
         """
+        return self.calculate_collector_positions(
+            rotation_angles,
+            nulling_baseline=(
+                self.nulling_baseline if nulling_baseline is None else nulling_baseline
+            ),
+            baseline_ratio=(
+                self.baseline_ratio if baseline_ratio is None else baseline_ratio
+            ),
+            nulling_baseline_range=self.nulling_baseline_range,
+            imaging_baseline_range=self.imaging_baseline_range,
+        )
+
+    @classmethod
+    def calculate_collector_positions(
+        cls,
+        rotation_angles: u.Quantity,
+        *,
+        nulling_baseline: float | u.Quantity,
+        baseline_ratio: float,
+        nulling_baseline_range: tuple[float | u.Quantity, float | u.Quantity] | None,
+        imaging_baseline_range: tuple[float | u.Quantity, float | u.Quantity] | None,
+    ) -> u.Quantity:
+        """Calculate projected X-array geometry without observatory state.
+
+        The array centroid is the origin. The x-axis spans the nulling
+        baseline and the y-axis spans the imaging baseline before rotation.
+        Positive rotations are counterclockwise about the line of sight.
+
+        Args:
+            rotation_angles (astropy.units.Quantity):
+                Scalar or nonempty 1D array of rotation angles.
+            nulling_baseline (float or astropy.units.Quantity):
+                Short baseline, in metres for unitless inputs.
+            baseline_ratio (float):
+                Imaging-to-nulling baseline ratio.
+            nulling_baseline_range (tuple or None):
+                Inclusive short-baseline bounds, in metres for unitless
+                inputs. None disables the constraint.
+            imaging_baseline_range (tuple or None):
+                Inclusive imaging-baseline bounds, in metres for unitless
+                inputs. None disables the constraint.
+
+        Returns:
+            astropy.units.Quantity:
+                Collector positions with shape (n_rotations, 4, 2),
+                in metres.
+
+        Raises:
+            TypeError:
+                If arguments have unsupported types.
+            ValueError:
+                If arguments are invalid or requested baselines exceed limits.
+
+        Notes:
+            All geometry parameters are explicit so that reference
+            calculations can be performed before Observatory initialization
+            without introducing independent configuration defaults.
+        """
         if not isinstance(rotation_angles, u.Quantity):
             raise TypeError("rotation_angles must be an Astropy Quantity.")
         try:
@@ -237,26 +295,23 @@ class LIFEObservatory(ObservatoryL2Halo):
         if angles.ndim != 1 or angles.size == 0 or not np.all(np.isfinite(angles)):
             raise ValueError("rotation_angles must be a nonempty, finite 1D array.")
 
-        baseline = (
-            self.nulling_baseline
-            if nulling_baseline is None
-            else self._positive_length(nulling_baseline, "nulling_baseline")
-        )
-        ratio = (
-            self.baseline_ratio
-            if baseline_ratio is None
-            else self._positive_ratio(baseline_ratio)
-        )
+        baseline = cls._positive_length(nulling_baseline, "nulling_baseline")
+        ratio = cls._positive_ratio(baseline_ratio)
         imaging_baseline = baseline * ratio
 
-        if self.nulling_baseline_range is not None and not (
-            self.nulling_baseline_range[0] <= baseline <= self.nulling_baseline_range[1]
+        nulling_range = cls._length_range(
+            nulling_baseline_range, "nulling_baseline_range"
+        )
+        imaging_range = cls._length_range(
+            imaging_baseline_range, "imaging_baseline_range"
+        )
+
+        if nulling_range is not None and not (
+            nulling_range[0] <= baseline <= nulling_range[1]
         ):
             raise ValueError("Requested nulling baseline is outside its allowed range.")
-        if self.imaging_baseline_range is not None and not (
-            self.imaging_baseline_range[0]
-            <= imaging_baseline
-            <= self.imaging_baseline_range[1]
+        if imaging_range is not None and not (
+            imaging_range[0] <= imaging_baseline <= imaging_range[1]
         ):
             raise ValueError("Requested imaging baseline is outside its allowed range.")
 
