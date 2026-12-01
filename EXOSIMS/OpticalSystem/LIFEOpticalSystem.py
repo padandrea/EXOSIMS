@@ -2021,6 +2021,252 @@ class LIFEOpticalSystem(OpticalSystem):
     # Stage 5 — EXOSIMS compatibility (photon-noise reference)
     # ================================================================
 
+    def get_life_zodiacal_rates(
+        self,
+        *,
+        zodiacal_light,
+        collector_positions: u.Quantity,
+        wavelengths: u.Quantity,
+        bin_widths: u.Quantity,
+        sky_positions: u.Quantity,
+        pixel_solid_angles: u.Quantity,
+        star_distance: u.Quantity,
+        star_luminosity: float | u.Quantity,
+        nEZ: float,
+        mode: dict,
+        local_zodi_longitude: u.Quantity,
+        local_zodi_latitude: u.Quantity,
+        absolute_longitude: u.Quantity | None = None,
+    ) -> dict[str, u.Quantity]:
+        """Calculate zodiacal photon rates from explicit physical inputs.
+
+        This calculation does not require SurveySimulation, SimulatedUniverse,
+        TargetList, or an initialized Observatory instance.
+
+        Args:
+            zodiacal_light (LIFEZodiacalLight):
+                Source model supplying local and exozodiacal emission.
+            collector_positions (astropy.units.Quantity):
+                Collector positions with shape (n_rotations, 4, 2).
+                Configurations must differ only by rigid planar rotations.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers in length units.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths in length units.
+            sky_positions (astropy.units.Quantity):
+                Angular integration grid, shape (n_sky, 2).
+            pixel_solid_angles (astropy.units.Quantity):
+                Solid angles of grid pixels in sr.
+            star_distance (astropy.units.Quantity):
+                Distance to the target star.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar units or equivalent physical units.
+            nEZ (float):
+                Explicit system dust level in zodis.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            local_zodi_longitude (astropy.units.Quantity):
+                Solar-relative target longitude.
+            local_zodi_latitude (astropy.units.Quantity):
+                Target ecliptic latitude.
+            absolute_longitude (astropy.units.Quantity or None):
+                Absolute ecliptic longitude required by the JWST model.
+
+        Returns:
+            dict[str, astropy.units.Quantity]:
+                Local and exozodi left/right count rates, each shape
+                (n_rotations, n_wavelengths), in 1/s.
+
+        Notes:
+            The exozodi is face-on and axisymmetric.
+            Rotation-invariant analytical backgrounds are evaluated once
+            and broadcast across all configurations.
+            Field-of-view treatment is handled by the optical integrators.
+        """
+        positions = collector_positions
+
+        background, ez_method, n_radial, n_ez = self.get_life_background_configuration(
+            mode
+        )
+
+        local_method = self.get_life_local_zodi_method(mode, background)
+
+        n_rotations = positions.shape[0]
+        reference_positions = positions[0]
+
+        def repeat_rotations(rate):
+            """Broadcast rotation-invariant background rates.
+
+            Args:
+                rate (astropy.units.Quantity):
+                    One-configuration background rate.
+
+            Returns:
+                astropy.units.Quantity:
+                    Rate broadcast across requested rotations.
+            """
+            return np.broadcast_to(rate.value, (n_rotations, rate.shape[1])) * rate.unit
+
+        if local_method != "grid" or ez_method != "grid":
+            diameter = self.pupilDiam.to_value(u.m)
+
+            fov_radii = (wavelengths.to_value(u.m) / (2.0 * diameter)) * u.rad
+
+            max_radius = np.max(fov_radii)
+
+        local_model = mode.get("LIFE_local_zodi_model", "mennesson")
+
+        local_arguments = {
+            "wavelengths": wavelengths,
+            "longitude": local_zodi_longitude,
+            "latitude": local_zodi_latitude,
+            "model": local_model,
+        }
+
+        if local_model == "jwst":
+            local_arguments["absolute_longitude"] = absolute_longitude
+
+        local_spectrum = zodiacal_light.get_local_zodi_spectral_radiance(
+            **local_arguments
+        )
+
+        if local_method == "analytic":
+
+            local_left, local_right = self.get_uniform_disk_background_rates(
+                reference_positions,
+                wavelengths,
+                bin_widths,
+                local_spectrum,
+                mode,
+            )
+
+        elif local_method == "hankel_linear":
+
+            radii = np.linspace(0.0, max_radius.to_value(u.rad), n_radial) * u.rad
+
+            local_radial = (
+                np.broadcast_to(
+                    local_spectrum.value[None, :],
+                    (n_radial, len(wavelengths)),
+                )
+                * local_spectrum.unit
+            )
+
+            local_left, local_right = self.get_axisymmetric_background_rates(
+                reference_positions,
+                wavelengths,
+                bin_widths,
+                radii,
+                local_radial,
+                mode,
+            )
+
+        else:
+
+            local_radiance = (
+                np.broadcast_to(
+                    local_spectrum.value[None, :],
+                    (len(sky_positions), len(wavelengths)),
+                )
+                * local_spectrum.unit
+            )
+
+            local_left, local_right = self.get_extended_background_rates(
+                collector_positions=positions,
+                wavelengths=wavelengths,
+                bin_widths=bin_widths,
+                sky_positions=sky_positions,
+                spectral_radiance=local_radiance,
+                pixel_solid_angles=pixel_solid_angles,
+                mode=mode,
+            )
+
+        if local_method != "grid":
+            local_left = repeat_rotations(local_left)
+            local_right = repeat_rotations(local_right)
+
+        if ez_method == "grid":
+
+            exozodi_radiance = zodiacal_light.get_exozodi_spectral_radiance(
+                sky_positions=sky_positions,
+                wavelengths=wavelengths,
+                nEZ=nEZ,
+                star_distance=star_distance,
+                star_luminosity=star_luminosity,
+            )
+
+            exozodi_left, exozodi_right = self.get_extended_background_rates(
+                collector_positions=positions,
+                wavelengths=wavelengths,
+                bin_widths=bin_widths,
+                sky_positions=sky_positions,
+                spectral_radiance=exozodi_radiance,
+                pixel_solid_angles=pixel_solid_angles,
+                mode=mode,
+            )
+
+        elif ez_method == "thin_rings":
+
+            ez_radii, ez_fluxes = zodiacal_light.get_exozodi_thin_rings(
+                wavelengths=wavelengths,
+                nEZ=nEZ,
+                star_distance=star_distance,
+                star_luminosity=star_luminosity,
+                fov_radii=fov_radii,
+                n_rings=n_ez,
+            )
+
+            exozodi_left, exozodi_right = self.get_thin_ring_background_rates(
+                reference_positions,
+                wavelengths,
+                bin_widths,
+                ez_radii,
+                ez_fluxes,
+                mode,
+            )
+
+        else:
+
+            spacing = "log" if ez_method == "hankel_log" else "linear"
+
+            ez_radii, ez_radiance = zodiacal_light.get_exozodi_radial_profile(
+                wavelengths=wavelengths,
+                nEZ=nEZ,
+                star_distance=star_distance,
+                star_luminosity=star_luminosity,
+                outer_radius=max_radius,
+                n_samples=n_ez,
+                spacing=spacing,
+            )
+
+            if ez_radii.size:
+
+                exozodi_left, exozodi_right = self.get_axisymmetric_background_rates(
+                    reference_positions,
+                    wavelengths,
+                    bin_widths,
+                    ez_radii,
+                    ez_radiance,
+                    mode,
+                )
+
+            else:
+
+                exozodi_left = np.zeros((1, len(wavelengths))) / u.s
+
+                exozodi_right = exozodi_left.copy()
+
+        if ez_method != "grid":
+            exozodi_left = repeat_rotations(exozodi_left)
+            exozodi_right = repeat_rotations(exozodi_right)
+
+        return {
+            "local_left": local_left,
+            "local_right": local_right,
+            "exozodi_left": exozodi_left,
+            "exozodi_right": exozodi_right,
+        }
+
     def get_life_detection_metrics(
         self,
         *,

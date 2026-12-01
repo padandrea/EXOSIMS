@@ -198,208 +198,37 @@ class LIFESurveySimulation(SurveySimulation):
 
             nEZ = float(dust_levels[0])
 
-        background, ez_method, n_radial, n_ez = OS.get_life_background_configuration(
-            mode
-        )
-
-        local_method = OS.get_life_local_zodi_method(mode, background)
-
         positions = Obs.get_collector_positions(
             rotation_angles,
             nulling_baseline=nulling_baseline,
         )
 
-        n_rotations = positions.shape[0]
-        reference_positions = positions[0]
+        absolute_longitude = None
 
-        def repeat_rotations(rate):
-            """Broadcast rotation-invariant background rates.
-
-            Args:
-                rate (astropy.units.Quantity):
-                    One-configuration background rate.
-
-            Returns:
-                astropy.units.Quantity:
-                    Rate broadcast across requested rotations.
-            """
-            return np.broadcast_to(rate.value, (n_rotations, rate.shape[1])) * rate.unit
-
-        if local_method != "grid" or ez_method != "grid":
-            diameter = OS.pupilDiam.to_value(u.m)
-
-            fov_radii = (wavelengths.to_value(u.m) / (2.0 * diameter)) * u.rad
-
-            max_radius = np.max(fov_radii)
-
-        # -----------------------------------------------------
-        # Local zodiacal light: source brightness
-        # -----------------------------------------------------
-
-        local_model = mode.get("LIFE_local_zodi_model", "mennesson")
-
-        local_arguments = {
-            "wavelengths": wavelengths,
-            "longitude": local_zodi_longitude,
-            "latitude": local_zodi_latitude,
-            "model": local_model,
-        }
-
-        if local_model == "jwst":
+        if mode.get("LIFE_local_zodi_model", "mennesson") == "jwst":
             if getattr(TL, "coords", None) is None:
                 raise ValueError("JWST requires absolute target coordinates.")
 
             ecliptic = TL.coords[sInd].transform_to(BarycentricMeanEcliptic())
 
-            local_arguments["absolute_longitude"] = ecliptic.lon
-            local_arguments["latitude"] = ecliptic.lat
+            absolute_longitude = ecliptic.lon
+            local_zodi_latitude = ecliptic.lat
 
-        local_spectrum = ZL.get_local_zodi_spectral_radiance(**local_arguments)
-
-        # -----------------------------------------------------
-        # Local zodiacal light: instrument transmission
-        # -----------------------------------------------------
-
-        if local_method == "analytic":
-
-            local_left, local_right = OS.get_uniform_disk_background_rates(
-                reference_positions,
-                wavelengths,
-                bin_widths,
-                local_spectrum,
-                mode,
-            )
-
-        elif local_method == "hankel_linear":
-
-            radii = np.linspace(0.0, max_radius.to_value(u.rad), n_radial) * u.rad
-
-            local_radial = (
-                np.broadcast_to(
-                    local_spectrum.value[None, :],
-                    (n_radial, len(wavelengths)),
-                )
-                * local_spectrum.unit
-            )
-
-            local_left, local_right = OS.get_axisymmetric_background_rates(
-                reference_positions,
-                wavelengths,
-                bin_widths,
-                radii,
-                local_radial,
-                mode,
-            )
-
-        else:
-
-            local_radiance = (
-                np.broadcast_to(
-                    local_spectrum.value[None, :],
-                    (len(sky_positions), len(wavelengths)),
-                )
-                * local_spectrum.unit
-            )
-
-            local_left, local_right = OS.get_extended_background_rates(
-                collector_positions=positions,
-                wavelengths=wavelengths,
-                bin_widths=bin_widths,
-                sky_positions=sky_positions,
-                spectral_radiance=local_radiance,
-                pixel_solid_angles=pixel_solid_angles,
-                mode=mode,
-            )
-
-        if local_method != "grid":
-            local_left = repeat_rotations(local_left)
-            local_right = repeat_rotations(local_right)
-
-        # -----------------------------------------------------
-        # Exozodiacal light: source and instrument transmission
-        # -----------------------------------------------------
-
-        if ez_method == "grid":
-
-            exozodi_radiance = ZL.get_exozodi_spectral_radiance(
-                sky_positions=sky_positions,
-                wavelengths=wavelengths,
-                nEZ=nEZ,
-                star_distance=star_distance,
-                star_luminosity=star_luminosity,
-            )
-
-            exozodi_left, exozodi_right = OS.get_extended_background_rates(
-                collector_positions=positions,
-                wavelengths=wavelengths,
-                bin_widths=bin_widths,
-                sky_positions=sky_positions,
-                spectral_radiance=exozodi_radiance,
-                pixel_solid_angles=pixel_solid_angles,
-                mode=mode,
-            )
-
-        elif ez_method == "thin_rings":
-
-            ez_radii, ez_fluxes = ZL.get_exozodi_thin_rings(
-                wavelengths=wavelengths,
-                nEZ=nEZ,
-                star_distance=star_distance,
-                star_luminosity=star_luminosity,
-                fov_radii=fov_radii,
-                n_rings=n_ez,
-            )
-
-            exozodi_left, exozodi_right = OS.get_thin_ring_background_rates(
-                reference_positions,
-                wavelengths,
-                bin_widths,
-                ez_radii,
-                ez_fluxes,
-                mode,
-            )
-
-        else:
-
-            spacing = "log" if ez_method == "hankel_log" else "linear"
-
-            ez_radii, ez_radiance = ZL.get_exozodi_radial_profile(
-                wavelengths=wavelengths,
-                nEZ=nEZ,
-                star_distance=star_distance,
-                star_luminosity=star_luminosity,
-                outer_radius=max_radius,
-                n_samples=n_ez,
-                spacing=spacing,
-            )
-
-            if ez_radii.size:
-
-                exozodi_left, exozodi_right = OS.get_axisymmetric_background_rates(
-                    reference_positions,
-                    wavelengths,
-                    bin_widths,
-                    ez_radii,
-                    ez_radiance,
-                    mode,
-                )
-
-            else:
-
-                exozodi_left = np.zeros((1, len(wavelengths))) / u.s
-
-                exozodi_right = exozodi_left.copy()
-
-        if ez_method != "grid":
-            exozodi_left = repeat_rotations(exozodi_left)
-            exozodi_right = repeat_rotations(exozodi_right)
-
-        return {
-            "local_left": local_left,
-            "local_right": local_right,
-            "exozodi_left": exozodi_left,
-            "exozodi_right": exozodi_right,
-        }
+        return OS.get_life_zodiacal_rates(
+            zodiacal_light=ZL,
+            collector_positions=positions,
+            wavelengths=wavelengths,
+            bin_widths=bin_widths,
+            sky_positions=sky_positions,
+            pixel_solid_angles=pixel_solid_angles,
+            star_distance=star_distance,
+            star_luminosity=star_luminosity,
+            nEZ=nEZ,
+            mode=mode,
+            local_zodi_longitude=local_zodi_longitude,
+            local_zodi_latitude=local_zodi_latitude,
+            absolute_longitude=absolute_longitude,
+        )
 
     def make_life_rate_provider(self, reference_context):
         """Create a spectral-rate provider for hypothetical planets.

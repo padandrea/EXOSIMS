@@ -1083,6 +1083,77 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
                         np.testing.assert_array_equal(rate.value, cache[cache_key])
 
+    def test_independent_optical_system_zodiacal_rates(self):
+        """Verify background rates without SurveySimulation state."""
+        survey, obs = self._make_fourier_observation()
+
+        optical = survey.OpticalSystem
+        zodiacal_light = survey.ZodiacalLight
+
+        collector_positions = survey.Observatory.get_collector_positions(
+            obs["rotation_angles"]
+        )
+
+        independent_inputs = {
+            "zodiacal_light": zodiacal_light,
+            "collector_positions": collector_positions,
+            "wavelengths": obs["wavelengths"],
+            "bin_widths": obs["bin_widths"],
+            "sky_positions": obs["sky_positions"],
+            "pixel_solid_angles": obs["pixel_solid_angles"],
+            "star_distance": survey.TargetList.dist[0],
+            "star_luminosity": survey.TargetList.L[0],
+            "nEZ": 1.0,
+            "local_zodi_longitude": obs["local_zodi_longitude"],
+            "local_zodi_latitude": obs["local_zodi_latitude"],
+        }
+
+        base_mode = dict(obs["mode"])
+        base_mode.pop("LIFE_background_method", None)
+        base_mode["LIFE_exozodi_samples"] = 256
+
+        cases = []
+
+        for local in ("grid", "hankel_linear", "analytic"):
+            for ez in (
+                "grid",
+                "hankel_linear",
+                "hankel_log",
+                "thin_rings",
+            ):
+                mode = {
+                    **base_mode,
+                    "LIFE_local_zodi_method": local,
+                    "LIFE_exozodi_method": ez,
+                }
+
+                expected = survey.get_life_zodiacal_rates(
+                    **{**obs, "mode": mode},
+                    nEZ=1.0,
+                )
+
+                cases.append((local, ez, mode, expected))
+
+        del survey
+
+        for local, ez, mode, expected in cases:
+            with self.subTest(local=local, ez=ez):
+                actual = optical.get_life_zodiacal_rates(
+                    **independent_inputs,
+                    mode=mode,
+                )
+
+                self.assertEqual(set(actual), set(expected))
+
+                for key in expected:
+                    self.assertEqual(actual[key].unit, expected[key].unit)
+                    self.assertEqual(actual[key].shape, expected[key].shape)
+
+                    np.testing.assert_array_equal(
+                        actual[key].value,
+                        expected[key].value,
+                    )
+
     def test_analytic_local_zodi_dispatch(self):
         """Analytical local zodi must not invoke radial quadrature."""
         survey, obs = self._make_fourier_observation()
