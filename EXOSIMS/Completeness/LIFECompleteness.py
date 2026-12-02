@@ -124,6 +124,43 @@ class LIFECompleteness(Completeness):
         if not callable(getattr(survey, "get_life_detection_metrics", None)):
             raise TypeError("survey must provide get_life_detection_metrics.")
 
+        return LIFECompleteness.detection_times_from_evaluator(
+            survey.get_life_detection_metrics,
+            observing_inputs,
+            universes,
+            observation_time,
+        )
+
+    @staticmethod
+    def detection_times_from_evaluator(
+        evaluate_observation, observing_inputs, universes, observation_time
+    ):
+        """Calculate population detection times using an observation evaluator.
+
+        Args:
+            evaluate_observation (callable):
+                Physical LIFE observation evaluator accepting explicit stellar,
+                planetary and instrument inputs.
+            observing_inputs (dict):
+                Shared observing configuration for one target star.
+            universes (list or tuple):
+                Planet positions, spectra and optional dust levels for each
+                simulated universe.
+            observation_time (astropy.units.Quantity):
+                Scalar observation duration.
+
+        Returns:
+            astropy.units.Quantity:
+                Required detection times in seconds, shape
+                (n_universes, max_planets). Missing and undetectable
+                planets are represented by positive infinity.
+
+        Notes:
+            Does not require an initialized SurveySimulation object.
+        """
+        if not callable(evaluate_observation):
+            raise TypeError("evaluate_observation must be callable.")
+
         if not isinstance(observing_inputs, dict):
             raise TypeError("observing_inputs must be a dictionary.")
 
@@ -194,7 +231,7 @@ class LIFECompleteness(Completeness):
                 rows.append(np.empty(0))
                 continue
 
-            result = survey.get_life_detection_metrics(
+            result = evaluate_observation(
                 **observing_inputs,
                 **universe,
                 integration_time=observation_time,

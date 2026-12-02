@@ -259,6 +259,46 @@ class TestLIFECompleteness(unittest.TestCase):
         self.assertAlmostEqual(result["expected_detections"], 2 / 3)
         self.assertAlmostEqual(result["probability_at_least_one"], 2 / 3)
 
+    def test_independent_observation_evaluator(self):
+        """Calculate completeness without an initialized survey object."""
+        evaluator = Mock(
+            side_effect=[
+                {"required_integration_time": np.array([1.0, 3.0]) * u.h},
+                {"required_integration_time": np.array([2.0]) * u.h},
+            ]
+        )
+
+        observing = {
+            "sInd": 0,
+            "wavelengths": np.array([10.0, 12.0]) * u.um,
+            "nEZ": 1.0,
+        }
+
+        universes = [
+            self.make_planet_universe(2),
+            self.make_planet_universe(0),
+            self.make_planet_universe(1),
+        ]
+
+        times = LIFECompleteness.detection_times_from_evaluator(
+            evaluator,
+            observing,
+            universes,
+            2 * u.h,
+        )
+
+        np.testing.assert_allclose(
+            times.to_value(u.h),
+            [[1.0, 3.0], [np.inf, np.inf], [2.0, np.inf]],
+        )
+
+        self.assertEqual(evaluator.call_count, 2)
+
+        result = LIFECompleteness.detection_statistics(times, 2 * u.h)
+
+        self.assertAlmostEqual(result["expected_detections"], 2 / 3)
+        self.assertAlmostEqual(result["probability_at_least_one"], 2 / 3)
+
     def test_all_universes_without_planets(self):
         """Return an empty planet axis without running instrument physics."""
         survey = Mock()
