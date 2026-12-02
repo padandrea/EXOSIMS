@@ -13,6 +13,7 @@ from astropy.coordinates import BarycentricMeanEcliptic
 from scipy.integrate import trapezoid
 
 from EXOSIMS.Prototypes.TargetList import TargetList
+from EXOSIMS.util.get_module import get_module
 
 
 class _CatalogOnlyReady(Exception):
@@ -56,7 +57,14 @@ class LIFETargetList(TargetList):
             performed.
     """
 
-    def __init__(self, *args, optional_filters=None, catalog_only=False, **specs):
+    def __init__(
+        self,
+        *args,
+        optional_filters=None,
+        catalog_only=False,
+        life_reference_observation=None,
+        **specs,
+    ):
         """Initialize LIFE stellar properties without legacy detection physics.
 
         Args:
@@ -67,6 +75,9 @@ class LIFETargetList(TargetList):
             catalog_only (bool):
                 Stop after physical stellar initialization for the incomplete LIFE
                 interface.
+            life_reference_observation (dict or None):
+                Explicit reference observing conditions for sensitivity
+                calculations. None leaves the reference provider unconfigured.
             **specs (dict):
                 Configuration passed to the inherited EXOSIMS module.
         """
@@ -107,6 +118,7 @@ class LIFETargetList(TargetList):
             super().__init__(
                 *args,
                 optional_filters=filters,
+                life_reference_observation=life_reference_observation,
                 **specs,
             )
         except _CatalogOnlyReady:
@@ -137,6 +149,111 @@ class LIFETargetList(TargetList):
             raise ValueError(
                 f"LIFEStarCatalog is missing attributes: {sorted(missing)}"
             )
+
+    def populate_target_list(self, **specs):
+        """Populate stellar properties and configure reference observations.
+
+        Args:
+            **specs (dict):
+                EXOSIMS mission configuration containing the observatory
+                geometry and optional LIFE reference observing conditions.
+        """
+        super().populate_target_list(**specs)
+
+        config = specs.get("life_reference_observation")
+        self._outspec["life_reference_observation"] = config
+
+        if config is None:
+            return
+
+        if not isinstance(config, dict):
+            raise TypeError("life_reference_observation must be a dictionary.")
+
+        required = {
+            "rotation_angles_deg",
+            "temperature_K",
+            "position_angle_deg",
+            "nEZ",
+            "local_zodi_longitude_deg",
+            "detector_pixels_per_output",
+        }
+
+        optional = {
+            "rotation_fractions",
+            "sky_positions_rad",
+            "pixel_solid_angles_sr",
+        }
+
+        missing = required - config.keys()
+        if missing:
+            raise ValueError(
+                f"Missing LIFE reference observation inputs: {sorted(missing)}"
+            )
+
+        unexpected = config.keys() - required - optional
+        if unexpected:
+            raise ValueError(
+                f"Unknown LIFE reference observation inputs: {sorted(unexpected)}"
+            )
+
+        geometry_keys = (
+            "nulling_baseline",
+            "baseline_ratio",
+            "nulling_baseline_range",
+            "imaging_baseline_range",
+        )
+
+        missing_geometry = set(geometry_keys) - specs.keys()
+        if missing_geometry:
+            raise ValueError(
+                "Reference observations require explicit mission geometry: "
+                f"{sorted(missing_geometry)}"
+            )
+
+        observatory_class = get_module(
+            specs["modules"]["Observatory"],
+            "Observatory",
+            silent=True,
+        )
+
+        temperature = float(config["temperature_K"])
+        nEZ = float(config["nEZ"])
+
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("Reference planet temperature must be positive.")
+
+        if not np.isfinite(nEZ) or nEZ < 0:
+            raise ValueError("Reference nEZ must be finite and nonnegative.")
+
+        sky_positions = config.get("sky_positions_rad")
+        pixel_solid_angles = config.get("pixel_solid_angles_sr")
+
+        if (sky_positions is None) != (pixel_solid_angles is None):
+            raise ValueError("Specify both sky positions and pixel solid angles.")
+
+        self.life_reference_context = self.make_life_reference_context(
+            observatory_class,
+            **{key: specs[key] for key in geometry_keys},
+            rotation_angles=u.Quantity(config["rotation_angles_deg"], u.deg),
+            temperature=temperature * u.K,
+            position_angle=float(config["position_angle_deg"]) * u.deg,
+            nEZ=nEZ,
+            local_zodi_longitude=(float(config["local_zodi_longitude_deg"]) * u.deg),
+            detector_pixels_per_output=config["detector_pixels_per_output"],
+            sky_positions=(
+                None if sky_positions is None else u.Quantity(sky_positions, u.rad)
+            ),
+            pixel_solid_angles=(
+                None
+                if pixel_solid_angles is None
+                else u.Quantity(pixel_solid_angles, u.sr)
+            ),
+            rotation_fractions=config.get("rotation_fractions"),
+        )
+
+        self.OpticalSystem.life_rate_provider = (
+            self.OpticalSystem.make_life_rate_provider(self.life_reference_context)
+        )
 
     def fillPhotometryVals(self):
         """Preserve catalog properties without synthesizing optical magnitudes."""

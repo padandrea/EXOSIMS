@@ -22,6 +22,9 @@ from unittest.mock import patch
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
+from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
+    LIFEPlanetPhysicalModel,
+)
 from EXOSIMS.Prototypes.TargetList import TargetList
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
@@ -131,6 +134,115 @@ class TestLIFETargetList(unittest.TestCase):
         # Grid integration must not silently use a missing grid.
         with self.assertRaisesRegex(ValueError, "Grid integration requires"):
             context_provider(tl, 0, None, None, {}, None)
+
+    def test_reference_provider_from_mission_specs(self):
+        """Connect mission specifications to the physical spectral provider."""
+        tl = self.make_list()
+        tl._outspec = {}
+        tl.L = np.array([1.0, 4.0, 0.25])
+
+        tl.diameter = 2.0 * (tl.radius / tl.dist).decompose().value * u.rad
+
+        tl.StarCatalog = SimpleNamespace(
+            Name=np.array(["Star A", "Star B", "Star C"]),
+            coords=SkyCoord(
+                ra=[0.0, 45.0, 90.0] * u.deg,
+                dec=[0.0, 20.0, 40.0] * u.deg,
+                distance=tl.dist,
+                frame="icrs",
+            ),
+            _outspec={},
+        )
+
+        tl.catalog_atts = ["Name", "coords"]
+        tl.required_catalog_atts = ["Name", "coords"]
+
+        tl.ZodiacalLight = LIFEZodiacalLight(verbose=False)
+        tl.PlanetPhysicalModel = LIFEPlanetPhysicalModel(verbose=False)
+
+        tl.OpticalSystem = LIFEOpticalSystem(
+            pupilDiam=3.0,
+            obscurFac=0.0,
+            scienceInstruments=[
+                {
+                    "name": "LIFE-spectrometer",
+                    "QE": 0.7,
+                    "optics": 0.8,
+                }
+            ],
+            starlightSuppressionSystems=[
+                {
+                    "name": "nuller",
+                    "lam": 10000,
+                    "optics": 0.75,
+                }
+            ],
+            observingModes=[
+                {
+                    "instName": "LIFE-spectrometer",
+                    "systName": "nuller",
+                    "SNR": 5.0,
+                    "LIFE_lambda_min": 10000,
+                    "LIFE_lambda_max": 12000,
+                    "LIFE_background_method": "fourier",
+                    "LIFE_exozodi_method": "hankel_log",
+                    "LIFE_local_zodi_method": "analytic",
+                    "LIFE_fov_boundary": "circle",
+                    "LIFE_fov_taper": "none",
+                }
+            ],
+            verbose=False,
+        )
+
+        config = {
+            "rotation_angles_deg": [0, 60, 120],
+            "temperature_K": 288.0,
+            "position_angle_deg": 0.0,
+            "nEZ": 3.0,
+            "local_zodi_longitude_deg": 135.0,
+            "detector_pixels_per_output": 3.0,
+        }
+
+        specs = {
+            "modules": {"Observatory": "LIFEObservatory"},
+            "nulling_baseline": 20.0,
+            "baseline_ratio": 6.0,
+            "nulling_baseline_range": [10.0, 100.0],
+            "imaging_baseline_range": None,
+            "life_reference_observation": config,
+        }
+
+        tl.populate_target_list(**specs)
+
+        self.assertTrue(callable(tl.OpticalSystem.life_rate_provider))
+        self.assertEqual(
+            tl._outspec["life_reference_observation"],
+            config,
+        )
+
+        mode = tl.OpticalSystem.observingModes[0]
+
+        times = tl.OpticalSystem.calc_intTime(
+            tl,
+            np.array([0, 0]),
+            None,
+            None,
+            np.array([15.0, 20.0]),
+            100.0 * u.mas,
+            mode,
+        )
+
+        self.assertEqual(times.shape, (2,))
+        self.assertTrue(times.unit.is_equivalent(u.s))
+        self.assertTrue(np.all(np.isfinite(times.value)))
+        self.assertTrue(np.all(times.value > 0))
+        self.assertGreater(times[1], times[0])
+
+        incomplete_specs = dict(specs)
+        del incomplete_specs["nulling_baseline"]
+
+        with self.assertRaisesRegex(ValueError, "explicit mission geometry"):
+            tl.populate_target_list(**incomplete_specs)
 
     def test_catalog_attributes_do_not_require_optical_photometry(self):
         """Keep V-band fields optional and require physical LIFE inputs."""
