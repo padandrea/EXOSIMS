@@ -298,6 +298,67 @@ class LIFEZodiacalLight(Mennesson):
 
         return radius.to_value(u.m) / distance * u.rad
 
+    def get_exozodi_reference_intensity(
+        self,
+        wavelengths,
+        bin_widths,
+        star_distance,
+        star_luminosity,
+    ):
+        """Calculate the band-integrated thermal exozodi reference intensity.
+
+        The reference is evaluated at 1 AU for a face-on, one-zodi
+        disk using the existing Kennedy thermal emission model.
+
+        Args:
+            wavelengths (astropy.units.Quantity):
+                One-dimensional spectral-bin centers.
+            bin_widths (astropy.units.Quantity):
+                Positive spectral-bin widths.
+            star_distance (astropy.units.Quantity):
+                Distance to the host star.
+            star_luminosity (float or astropy.units.Quantity):
+                Stellar luminosity in solar luminosities.
+
+        Returns:
+            astropy.units.Quantity:
+                Reference photon surface brightness in photon / (s m2 arcsec2).
+
+        Notes:
+            This reference preserves the conventional EXOSIMS JEZ0
+            interface. It is not a normalization of the full LIFE dust
+            disk and must not be scaled by inverse-square orbital distance.
+        """
+        if not isinstance(wavelengths, u.Quantity):
+            raise TypeError("wavelengths must be an Astropy Quantity.")
+
+        if not isinstance(bin_widths, u.Quantity):
+            raise TypeError("bin_widths must be an Astropy Quantity.")
+
+        widths = bin_widths.to(u.um)
+
+        if (
+            wavelengths.ndim != 1
+            or wavelengths.size == 0
+            or widths.shape != wavelengths.shape
+            or not np.all(np.isfinite(widths.value))
+            or np.any(widths.value <= 0)
+        ):
+            raise ValueError("Invalid spectral bins or bin widths.")
+
+        theta = (1 * u.au / star_distance).decompose().value
+        sky_positions = np.array([[theta, 0.0]]) * u.rad
+
+        radiance = self.get_exozodi_spectral_radiance(
+            sky_positions=sky_positions,
+            wavelengths=wavelengths,
+            nEZ=1.0,
+            star_distance=star_distance,
+            star_luminosity=star_luminosity,
+        )
+
+        return np.sum(radiance[0] * widths).to(u.photon / (u.s * u.m**2 * u.arcsec**2))
+
     def get_exozodi_radial_profile(
         self,
         wavelengths,

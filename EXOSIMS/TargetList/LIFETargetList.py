@@ -1,8 +1,9 @@
 """LIFE-specific EXOSIMS target-list inputs and stellar blackbody fluxes.
 
 The LIFE catalog uses physical stellar properties without reconstructing
-optical photometry. The inherited exozodi/completeness initialization remains
-blocked until the LIFE observation and completeness interfaces are connected.
+optical photometry. Thermal exozodi reference intensities preserve the
+EXOSIMS JEZ0 interface. Full detection-limit and completeness initialization
+remain incomplete.
 """
 
 import astropy.units as u
@@ -21,8 +22,9 @@ class LIFETargetList(TargetList):
     """TargetList using catalogued LTC4 physical stellar properties.
 
     No V-band photometry is fabricated, and stellar masses are taken from LTC4.
-    Full construction intentionally stops at ``calc_all_JEZ0`` until the LIFE
-    observation and completeness interfaces replace reflected-light assumptions.
+    Catalog-only construction stops at ``calc_all_JEZ0``.
+    Full construction initializes thermal exozodi reference intensities
+    before reaching the incomplete LIFE detection-limit interface.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -293,23 +295,46 @@ class LIFETargetList(TargetList):
         return self.star_fluxes[mode["hex"]][sInds]
 
     def calc_all_JEZ0(self):
-        """Prevent the inherited visible-light exozodi prescription being used.
+        """Initialize thermal exozodi reference intensities for all modes.
+
+        Stores band-integrated one-zodi photon surface brightness at
+        1 AU for each target and observing mode.
+
+        The reference intensities preserve the conventional EXOSIMS
+        JEZ0 data structure but are not used to normalize the full
+        LIFE thermal dust disk.
 
         Raises:
-            NotImplementedError:
-                Full LIFE background initialization is not implemented.
             _CatalogOnlyReady:
                 Signals the intentional catalog-only initialization checkpoint.
         """
         if getattr(self, "_catalog_only", False):
             raise _CatalogOnlyReady()
-        raise NotImplementedError(
-            "LIFETargetList requires a LIFE-specific exozodi/completeness "
-            "interface. The inherited TargetList.calc_all_JEZ0 uses "
-            "optical color factors and MV, which are not valid LIFE "
-            "mid-IR background inputs. Stellar starFlux() is implemented "
-            "and can be tested independently."
-        )
+
+        # The current LIFE dust model is face-on and axisymmetric.
+        # Do not apply the inherited optical inclination correction.
+        self.system_fbeta = np.ones(self.nStars)
+
+        reference_intensities = {}
+
+        for mode in self.OpticalSystem.observingModes:
+            wavelengths, bin_widths = self.OpticalSystem.get_spectral_bins_from_mode(
+                mode
+            )
+
+            reference_intensities[mode["hex"]] = u.Quantity(
+                [
+                    self.ZodiacalLight.get_exozodi_reference_intensity(
+                        wavelengths=wavelengths,
+                        bin_widths=bin_widths,
+                        star_distance=self.dist[sInd],
+                        star_luminosity=self.L[sInd],
+                    )
+                    for sInd in range(self.nStars)
+                ]
+            )
+
+        self.JEZ0 = reference_intensities
 
     def calc_saturation_and_intCutoff_vals(self):
         """Prevent inherited reflected-light detection-limit calculations.

@@ -19,8 +19,10 @@ from astropy.constants import c, h
 from astropy.modeling.physical_models import BlackBody
 from unittest.mock import patch
 
+from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.TargetList import TargetList
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
+from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
 
 
 class TestLIFETargetList(unittest.TestCase):
@@ -184,11 +186,81 @@ class TestLIFETargetList(unittest.TestCase):
         with self.assertRaises(IndexError):
             tl.starFlux([tl.nStars], self.flat_mode())
 
-    def test_legacy_exozodi_is_explicitly_blocked(self):
-        """Prevent use of the conventional exozodi calculation."""
+    def test_thermal_exozodi_reference_initialization(self):
+        """Initialize physical thermal references without optical photometry."""
         tl = self.make_list()
-        with self.assertRaisesRegex(NotImplementedError, "LIFE-specific exozodi"):
+        tl.L = np.array([1.0, 4.0, 0.25])
+        tl.JEZ0 = {}
+
+        tl.ZodiacalLight = LIFEZodiacalLight(verbose=False)
+        tl.OpticalSystem = LIFEOpticalSystem.__new__(LIFEOpticalSystem)
+
+        modes = [
+            {
+                "hex": "life-full",
+                "lam": 11.25 * u.um,
+                "deltaLam": 14.5 * u.um,
+                "inst": {
+                    "name": "spectro",
+                    "Rs": 100 / 3,
+                },
+            },
+            {
+                "hex": "life-narrow",
+                "lam": 10.0 * u.um,
+                "deltaLam": 4.0 * u.um,
+                "inst": {
+                    "name": "spectro",
+                    "Rs": 100 / 3,
+                },
+            },
+        ]
+
+        tl.OpticalSystem.observingModes = modes
+
+        with patch.object(
+            tl.ZodiacalLight,
+            "calc_JEZ0",
+            side_effect=AssertionError("Legacy optical exozodi called."),
+        ):
             tl.calc_all_JEZ0()
+
+        self.assertEqual(set(tl.JEZ0), {"life-full", "life-narrow"})
+
+        np.testing.assert_array_equal(
+            tl.system_fbeta,
+            np.ones(tl.nStars),
+        )
+
+        unit = u.photon / (u.s * u.m**2 * u.arcsec**2)
+
+        for mode in modes:
+            with self.subTest(mode=mode["hex"]):
+                actual = tl.JEZ0[mode["hex"]]
+
+                self.assertEqual(actual.shape, (tl.nStars,))
+                self.assertTrue(actual.unit.is_equivalent(unit))
+                self.assertTrue(np.all(np.isfinite(actual.value)))
+                self.assertTrue(np.all(actual.value > 0))
+
+                wavelengths, widths = tl.OpticalSystem.get_spectral_bins_from_mode(mode)
+
+                for sInd in range(tl.nStars):
+                    expected = tl.ZodiacalLight.get_exozodi_reference_intensity(
+                        wavelengths=wavelengths,
+                        bin_widths=widths,
+                        star_distance=tl.dist[sInd],
+                        star_luminosity=tl.L[sInd],
+                    )
+
+                    np.testing.assert_allclose(
+                        actual[sInd].to_value(unit),
+                        expected.to_value(unit),
+                        rtol=1e-12,
+                        atol=0,
+                    )
+
+        self.assertTrue(np.all(tl.JEZ0["life-full"] > tl.JEZ0["life-narrow"]))
 
     def test_legacy_detection_limits_are_blocked(self):
         """Prevent inherited reflected-light detection-limit calculations."""

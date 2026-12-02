@@ -77,6 +77,52 @@ class TestLIFEZodiacalLight(unittest.TestCase):
             rtol=1e-10,
         )
 
+    def test_exozodi_reference_intensity(self):
+        """Verify band integration and distance-independent surface brightness."""
+        wavelengths = np.array([8.0, 12.0]) * u.um
+        widths = np.array([0.24, 0.36]) * u.um
+
+        unit = u.photon / (u.s * u.m**2 * u.arcsec**2)
+
+        radiance = self.zodi.get_exozodi_spectral_radiance(
+            sky_positions=sky_at_radius(1.0),
+            wavelengths=wavelengths,
+            nEZ=1.0,
+            star_distance=10 * u.pc,
+            star_luminosity=1.0,
+        )
+
+        expected = np.sum(radiance[0] * widths).to(unit)
+
+        for distance in (5, 10, 20):
+            with self.subTest(distance=distance):
+                actual = self.zodi.get_exozodi_reference_intensity(
+                    wavelengths=wavelengths,
+                    bin_widths=widths,
+                    star_distance=distance * u.pc,
+                    star_luminosity=1.0,
+                )
+
+                self.assertTrue(actual.unit.is_equivalent(unit))
+
+                np.testing.assert_allclose(
+                    actual.to_value(unit),
+                    expected.value,
+                    rtol=1e-12,
+                    atol=0,
+                )
+
+    def test_exozodi_reference_inside_inner_edge(self):
+        """Return zero when 1 AU lies inside the dust sublimation radius."""
+        actual = self.zodi.get_exozodi_reference_intensity(
+            wavelengths=np.array([8.0, 12.0]) * u.um,
+            bin_widths=np.array([0.24, 0.36]) * u.um,
+            star_distance=10 * u.pc,
+            star_luminosity=1e6,
+        )
+
+        self.assertEqual(actual.value, 0.0)
+
     def test_exozodi_scales_linearly_with_nez(self):
         """Verify linear scaling with exozodiacal dust level."""
         arguments = dict(
