@@ -9,6 +9,7 @@ remain incomplete.
 import astropy.units as u
 import numpy as np
 from astropy.constants import c, h, k_B
+from astropy.coordinates import BarycentricMeanEcliptic
 from scipy.integrate import trapezoid
 
 from EXOSIMS.Prototypes.TargetList import TargetList
@@ -293,6 +294,126 @@ class LIFETargetList(TargetList):
             self.star_fluxes[mode["hex"]][missing] = values * flux_unit
 
         return self.star_fluxes[mode["hex"]][sInds]
+
+    @staticmethod
+    def make_life_reference_context(
+        observatory_class,
+        *,
+        nulling_baseline,
+        baseline_ratio,
+        nulling_baseline_range,
+        imaging_baseline_range,
+        rotation_angles,
+        temperature,
+        position_angle,
+        nEZ,
+        local_zodi_longitude,
+        detector_pixels_per_output,
+        sky_positions,
+        pixel_solid_angles,
+        rotation_fractions=None,
+    ):
+        """Create reference observation conditions without observatory state.
+
+        Args:
+            observatory_class (type):
+                Configured LIFE Observatory class.
+            nulling_baseline (float or astropy.units.Quantity):
+                Reference nulling baseline in metres.
+            baseline_ratio (float):
+                Imaging-to-nulling baseline ratio.
+            nulling_baseline_range (tuple or None):
+                Permitted nulling baseline range.
+            imaging_baseline_range (tuple or None):
+                Permitted imaging baseline range.
+            rotation_angles (astropy.units.Quantity):
+                Reference array rotation angles.
+            temperature (astropy.units.Quantity):
+                Reference planet temperature in kelvin.
+            position_angle (astropy.units.Quantity):
+                Reference planetary position angle.
+            nEZ (float):
+                Reference exozodiacal dust level in zodis.
+            local_zodi_longitude (astropy.units.Quantity):
+                Reference solar-relative ecliptic longitude.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per channel and output.
+            sky_positions (astropy.units.Quantity or None):
+                Angular integration grid, when required.
+            pixel_solid_angles (astropy.units.Quantity or None):
+                Integration pixel solid angles, when required.
+            rotation_fractions (numpy.ndarray or None):
+                Exposure fractions for the reference rotations.
+
+        Returns:
+            callable:
+                Reference context provider compatible with the LIFE
+                OpticalSystem spectral-rate interface.
+
+        Notes:
+            Reference conditions describe hypothetical observations.
+            They do not replace actual simulated planetary properties
+            or mission-time observing conditions.
+        """
+        collector_positions = observatory_class.calculate_collector_positions(
+            rotation_angles,
+            nulling_baseline=nulling_baseline,
+            baseline_ratio=baseline_ratio,
+            nulling_baseline_range=nulling_baseline_range,
+            imaging_baseline_range=imaging_baseline_range,
+        )
+
+        def reference_context(TL, sInd, fZ, JEZ, mode, TK):
+            """Return explicit physical reference conditions for one target.
+
+            Args:
+                TL (TargetList):
+                    Target list containing stellar coordinates.
+                sInd (int):
+                    Target star index.
+                fZ (astropy.units.Quantity or None):
+                    Conventional local-zodi interface input.
+                JEZ (astropy.units.Quantity or None):
+                    Conventional exozodi interface input.
+                mode (dict):
+                    Observing mode.
+                TK (TimeKeeping or None):
+                    Optional conventional mission-time context.
+
+            Returns:
+                dict:
+                    Reference observation inputs for LIFE spectral
+                    signal and noise calculations.
+            """
+            background, exozodi_method, _, _ = (
+                TL.OpticalSystem.get_life_background_configuration(mode)
+            )
+
+            local_method = TL.OpticalSystem.get_life_local_zodi_method(mode, background)
+
+            if local_method == "grid" or exozodi_method == "grid":
+                if sky_positions is None or pixel_solid_angles is None:
+                    raise ValueError(
+                        "Grid integration requires explicit sky positions "
+                        "and pixel solid angles."
+                    )
+
+            ecliptic = TL.coords[sInd].transform_to(BarycentricMeanEcliptic())
+
+            return {
+                "temperature": temperature,
+                "position_angle": position_angle,
+                "nEZ": nEZ,
+                "collector_positions": collector_positions.copy(),
+                "sky_positions": sky_positions,
+                "pixel_solid_angles": pixel_solid_angles,
+                "local_zodi_longitude": local_zodi_longitude,
+                "local_zodi_latitude": ecliptic.lat,
+                "detector_pixels_per_output": detector_pixels_per_output,
+                "rotation_fractions": rotation_fractions,
+            }
+
+        return reference_context
 
     def calc_all_JEZ0(self):
         """Initialize thermal exozodi reference intensities for all modes.

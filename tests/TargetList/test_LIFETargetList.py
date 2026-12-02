@@ -19,6 +19,8 @@ from astropy.constants import c, h
 from astropy.modeling.physical_models import BlackBody
 from unittest.mock import patch
 
+from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
+from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.TargetList import TargetList
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
@@ -48,6 +50,87 @@ class TestLIFETargetList(unittest.TestCase):
             "LIFE_lambda_max": upper_nm,
             "bandpass": lambda wavelength: np.ones(wavelength.size),
         }
+
+    def test_independent_reference_context(self):
+        """Use explicit mission geometry without an Observatory instance."""
+        tl = self.make_list()
+
+        tl.OpticalSystem = object.__new__(LIFEOpticalSystem)
+        tl.coords = SkyCoord(
+            ra=[0.0, 45.0, 90.0] * u.deg,
+            dec=[0.0, 20.0, 40.0] * u.deg,
+            distance=tl.dist,
+            frame="icrs",
+        )
+
+        angles = np.array([0.0, 60.0, 120.0]) * u.deg
+
+        context_provider = tl.make_life_reference_context(
+            LIFEObservatory,
+            nulling_baseline=20.0 * u.m,
+            baseline_ratio=6.0,
+            nulling_baseline_range=(10.0, 100.0),
+            imaging_baseline_range=None,
+            rotation_angles=angles,
+            temperature=288.0 * u.K,
+            position_angle=0.0 * u.deg,
+            nEZ=3.0,
+            local_zodi_longitude=135.0 * u.deg,
+            detector_pixels_per_output=3.0,
+            sky_positions=None,
+            pixel_solid_angles=None,
+        )
+
+        mode = {
+            "LIFE_background_method": "fourier",
+            "LIFE_exozodi_method": "hankel_log",
+            "LIFE_local_zodi_method": "analytic",
+            "LIFE_fov_boundary": "circle",
+            "LIFE_fov_taper": "none",
+        }
+
+        first = context_provider(tl, 0, None, None, mode, None)
+        second = context_provider(tl, 1, None, None, mode, None)
+
+        expected_positions = LIFEObservatory.calculate_collector_positions(
+            angles,
+            nulling_baseline=20.0 * u.m,
+            baseline_ratio=6.0,
+            nulling_baseline_range=(10.0, 100.0),
+            imaging_baseline_range=None,
+        )
+
+        np.testing.assert_allclose(
+            first["collector_positions"].to_value(u.m),
+            expected_positions.to_value(u.m),
+        )
+
+        self.assertEqual(
+            first["collector_positions"].shape,
+            (3, 4, 2),
+        )
+
+        self.assertEqual(first["nEZ"], 3.0)
+        self.assertEqual(first["temperature"], 288.0 * u.K)
+
+        expected_latitude = tl.coords[1].transform_to(BarycentricMeanEcliptic()).lat
+
+        self.assertAlmostEqual(
+            second["local_zodi_latitude"].to_value(u.deg),
+            expected_latitude.to_value(u.deg),
+        )
+
+        # Conventional scalar exozodi inputs must not alter
+        # the explicitly configured reference dust level.
+        legacy_JEZ = 100.0 * u.photon / (u.s * u.m**2 * u.arcsec**2)
+
+        legacy_context = context_provider(tl, 0, None, legacy_JEZ, mode, None)
+
+        self.assertEqual(legacy_context["nEZ"], first["nEZ"])
+
+        # Grid integration must not silently use a missing grid.
+        with self.assertRaisesRegex(ValueError, "Grid integration requires"):
+            context_provider(tl, 0, None, None, {}, None)
 
     def test_catalog_attributes_do_not_require_optical_photometry(self):
         """Keep V-band fields optional and require physical LIFE inputs."""
