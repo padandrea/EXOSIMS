@@ -38,6 +38,9 @@ class LIFETargetList(TargetList):
         catalog_only (bool):
             Stop after physical stellar initialization for the incomplete LIFE
             interface.
+        life_reference_observation (dict or None):
+            Explicit reference observing conditions for sensitivity
+            calculations. None leaves the reference provider unconfigured.
         **specs (dict):
             Configuration passed to the inherited EXOSIMS module.
 
