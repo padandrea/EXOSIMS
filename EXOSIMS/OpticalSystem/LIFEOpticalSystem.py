@@ -2,6 +2,7 @@
 
 import astropy.units as u
 import numpy as np
+from astropy.coordinates import BarycentricMeanEcliptic
 from scipy.optimize import brentq
 from scipy.special import j0, j1
 from synphot import Observation, SpectralElement
@@ -2439,6 +2440,309 @@ class LIFEOpticalSystem(OpticalSystem):
             "snr": snr,
             "required_integration_time": required_time,
         }
+
+    def get_life_reference_detection_metrics(
+        self,
+        TL,
+        *,
+        sInd,
+        wavelengths,
+        bin_widths,
+        planet_sky_positions,
+        planet_spectral_fluxes,
+        stellar_angular_radius,
+        stellar_spectral_flux,
+        collector_positions,
+        sky_positions,
+        pixel_solid_angles,
+        mode,
+        local_zodi_longitude,
+        local_zodi_latitude,
+        integration_time,
+        detector_pixels_per_output,
+        nEZ,
+        rotation_fractions=None,
+        snr_threshold=None,
+    ):
+        """Evaluate a reference observation without initialized survey state.
+
+        Args:
+            TL (TargetList):
+                Target list supplying stellar properties and zodiacal light.
+            sInd (int):
+                Target star index.
+            wavelengths (astropy.units.Quantity):
+                Spectral-bin centers.
+            bin_widths (astropy.units.Quantity):
+                Spectral-bin widths.
+            planet_sky_positions (astropy.units.Quantity):
+                Hypothetical planet angular positions.
+            planet_spectral_fluxes (astropy.units.Quantity):
+                Planet photon flux densities at the observer.
+            stellar_angular_radius (astropy.units.Quantity):
+                Apparent stellar angular radius.
+            stellar_spectral_flux (astropy.units.Quantity):
+                Stellar photon flux density at the observer.
+            collector_positions (astropy.units.Quantity):
+                Explicit projected collector coordinates.
+            sky_positions (astropy.units.Quantity):
+                Angular integration grid.
+            pixel_solid_angles (astropy.units.Quantity):
+                Solid angles of integration pixels.
+            mode (dict):
+                Observing-mode configuration.
+            local_zodi_longitude (astropy.units.Quantity):
+                Solar-relative target longitude.
+            local_zodi_latitude (astropy.units.Quantity):
+                Target ecliptic latitude.
+            integration_time (astropy.units.Quantity):
+                Total observation duration.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per channel and output.
+            nEZ (float):
+                Explicit reference exozodiacal dust level.
+            rotation_fractions (numpy.ndarray or None):
+                Exposure fractions assigned to array rotations.
+            snr_threshold (float or None):
+                Required detection SNR.
+
+        Returns:
+            dict:
+                Component photon rates, spectral signal and variance rates,
+                SNR and required integration times.
+        """
+        if nEZ is None:
+            raise ValueError("Reference observations require explicit nEZ.")
+
+        absolute_longitude = None
+
+        if mode.get("LIFE_local_zodi_model", "mennesson") == "jwst":
+            if getattr(TL, "coords", None) is None:
+                raise ValueError("JWST requires absolute target coordinates.")
+
+            ecliptic = TL.coords[sInd].transform_to(BarycentricMeanEcliptic())
+            absolute_longitude = ecliptic.lon
+            local_zodi_latitude = ecliptic.lat
+
+        zodiacal_rates = self.get_life_zodiacal_rates(
+            zodiacal_light=TL.ZodiacalLight,
+            collector_positions=collector_positions,
+            wavelengths=wavelengths,
+            bin_widths=bin_widths,
+            sky_positions=sky_positions,
+            pixel_solid_angles=pixel_solid_angles,
+            star_distance=TL.dist[sInd],
+            star_luminosity=TL.L[sInd],
+            nEZ=nEZ,
+            mode=mode,
+            local_zodi_longitude=local_zodi_longitude,
+            local_zodi_latitude=local_zodi_latitude,
+            absolute_longitude=absolute_longitude,
+        )
+
+        return self.get_life_detection_metrics(
+            collector_positions=collector_positions,
+            wavelengths=wavelengths,
+            bin_widths=bin_widths,
+            planet_sky_positions=planet_sky_positions,
+            planet_spectral_fluxes=planet_spectral_fluxes,
+            stellar_angular_radius=stellar_angular_radius,
+            stellar_spectral_flux=stellar_spectral_flux,
+            zodiacal_rates=zodiacal_rates,
+            mode=mode,
+            integration_time=integration_time,
+            detector_pixels_per_output=detector_pixels_per_output,
+            rotation_fractions=rotation_fractions,
+            snr_threshold=snr_threshold,
+        )
+
+    def make_life_rate_provider(
+        self,
+        reference_context,
+        *,
+        evaluate_observation=None,
+    ):
+        """Create a spectral-rate provider for hypothetical planets.
+
+        Actual simulated planet properties are never required.
+
+        Args:
+            reference_context (callable):
+                Maps (TL, sInd, fZ, JEZ, mode, TK) to assumed temperature,
+                position angle, explicit nEZ and observation geometry.
+            evaluate_observation (callable or None):
+                Observation evaluator accepting the target list and explicit
+                observation inputs. None uses the state-independent LIFE
+                reference observation evaluator.
+
+        Returns:
+            callable:
+                Rate provider accepting (TL, sInds, fZ, JEZ, dMag, WA, mode, TK)
+                and returning spectral signal and variance rates.
+        """
+        if not callable(reference_context):
+            raise TypeError("reference_context must be callable.")
+
+        if evaluate_observation is None:
+            evaluate_observation = self.get_life_reference_detection_metrics
+
+        if not callable(evaluate_observation):
+            raise TypeError("evaluate_observation must be callable.")
+
+        def provider(TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
+            """Evaluate hypothetical planets using explicit reference conditions.
+
+            Args:
+                TL (TargetList):
+                    Target list supplying stellar properties.
+                sInds (array-like):
+                    Indices of target stars.
+                fZ (astropy.units.Quantity or None):
+                    Local-zodi input supplied to the rate provider, in 1/arcsec2 when
+                    specified.
+                JEZ (astropy.units.Quantity or None):
+                    Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
+                    when specified.
+                dMag (float or array-like):
+                    Band-integrated planet/star photon-flux contrast in magnitudes.
+                WA (astropy.units.Quantity):
+                    Planet angular separation from the host star.
+                mode (dict):
+                    EXOSIMS observing-mode configuration.
+                TK (TimeKeeping or None):
+                    Optional mission-time context.
+
+            Returns:
+                tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                    Signal and variance rates in 1/s, one row per hypothetical candidate.
+            """
+            sInds = np.atleast_1d(sInds)
+
+            if (
+                sInds.ndim != 1
+                or sInds.size == 0
+                or not np.issubdtype(sInds.dtype, np.integer)
+                or np.any(sInds < 0)
+                or np.any(sInds >= len(TL.dist))
+            ):
+                raise ValueError("Invalid target indices.")
+
+            n_candidates = sInds.size
+
+            def per_candidate(value, name):
+                """Broadcast scalar reference inputs to candidates.
+
+                Args:
+                    value (array-like or None):
+                        Scalar, vector or None to broadcast.
+                    name (str):
+                        Input name for validation errors.
+
+                Returns:
+                    list or numpy.ndarray:
+                        One value for each candidate.
+                """
+                if value is None:
+                    return [None] * n_candidates
+
+                values = np.atleast_1d(value)
+
+                if values.shape == (1,):
+                    return [values[0]] * n_candidates
+
+                if values.shape != (n_candidates,):
+                    raise ValueError(f"{name} must match candidate count.")
+
+                return values
+
+            contrasts = per_candidate(dMag, "dMag")
+            separations = per_candidate(WA, "WA")
+            local_zodi = per_candidate(fZ, "fZ")
+            exozodi = per_candidate(JEZ, "JEZ")
+
+            wavelengths, bin_widths = self.get_spectral_bins_from_mode(mode)
+
+            signal_rows = []
+            variance_rows = []
+
+            for i, sInd in enumerate(sInds):
+                context = dict(
+                    reference_context(
+                        TL,
+                        sInd,
+                        local_zodi[i],
+                        exozodi[i],
+                        mode,
+                        TK,
+                    )
+                )
+
+                temperature = context.pop("temperature")
+                position_angle = context.pop("position_angle")
+
+                if context.get("nEZ") is None:
+                    raise ValueError("Reference observations require explicit nEZ.")
+
+                separation = separations[i].to_value(u.rad)
+                angle = position_angle.to_value(u.rad)
+
+                if (
+                    not np.isfinite(separation)
+                    or separation < 0
+                    or not np.isfinite(angle)
+                ):
+                    raise ValueError("Invalid planet sky position.")
+
+                planet_position = (
+                    np.array(
+                        [
+                            [
+                                separation * np.cos(angle),
+                                separation * np.sin(angle),
+                            ]
+                        ]
+                    )
+                    * u.rad
+                )
+
+                stellar_spectrum = TL.blackbody_photon_flux_density(
+                    wavelengths,
+                    TL.Teff[sInd],
+                    TL.radius[sInd],
+                    TL.dist[sInd],
+                )
+
+                planet_spectrum = TL.PlanetPhysicalModel.get_spectrum_from_dmag(
+                    wavelengths,
+                    bin_widths,
+                    stellar_spectrum,
+                    contrasts[i],
+                    temperature,
+                )
+
+                result = evaluate_observation(
+                    TL,
+                    sInd=int(sInd),
+                    wavelengths=wavelengths,
+                    bin_widths=bin_widths,
+                    planet_sky_positions=planet_position,
+                    planet_spectral_fluxes=planet_spectrum,
+                    stellar_angular_radius=TL.diameter[sInd] / 2,
+                    stellar_spectral_flux=stellar_spectrum[0],
+                    mode=mode,
+                    integration_time=1 * u.s,
+                    **context,
+                )
+
+                signal_rows.append(result["signal_rates"])
+                variance_rows.append(result["noise_variance_rates"])
+
+            return (
+                np.concatenate(signal_rows, axis=0),
+                np.concatenate(variance_rows, axis=0),
+            )
+
+        return provider
 
     def _get_life_spectral_rates(self, TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
         """Obtain observation-specific spectral rates.

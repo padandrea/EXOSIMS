@@ -231,188 +231,34 @@ class LIFESurveySimulation(SurveySimulation):
         )
 
     def make_life_rate_provider(self, reference_context):
-        """Create a spectral-rate provider for hypothetical planets.
-
-        reference_context must be a callable receiving:
-
-            TL, sInd, fZ, JEZ, mode, TK
-
-        It returns the assumed planetary temperature, position
-        angle, explicit exozodi level, and observation geometry.
-
-        Actual simulated planet properties are never required.
+        """Delegate reference spectral-rate construction to OpticalSystem.
 
         Args:
             reference_context (callable):
-                Maps (TL, sInd, fZ, JEZ, mode, TK) to assumed temperature, position
-                angle, explicit nEZ and observation geometry.
+                Maps reference candidates to explicit observation conditions.
 
         Returns:
             callable:
-                Rate provider accepting (TL, sInds, fZ, JEZ, dMag, WA, mode, TK) and
-                returning spectral signal and variance rates.
+                Reference spectral-rate provider using survey geometry.
         """
         if not callable(reference_context):
             raise TypeError("reference_context must be callable.")
 
-        def provider(TL, sInds, fZ, JEZ, dMag, WA, mode, TK):
-            """Evaluate hypothetical planets using explicit reference conditions.
-
-            Args:
-                TL (TargetList):
-                    Target list supplying stellar properties.
-                sInds (array-like):
-                    Indices of target stars.
-                fZ (astropy.units.Quantity or None):
-                    Local-zodi input supplied to the rate provider, in 1/arcsec2 when
-                    specified.
-                JEZ (astropy.units.Quantity or None):
-                    Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
-                    when specified.
-                dMag (float or array-like):
-                    Band-integrated planet/star photon-flux contrast in magnitudes.
-                WA (astropy.units.Quantity):
-                    Planet angular separation from the host star.
-                mode (dict):
-                    EXOSIMS observing-mode configuration.
-                TK (TimeKeeping or None):
-                    Optional mission-time context.
-
-            Returns:
-                tuple[astropy.units.Quantity, astropy.units.Quantity]:
-                    Signal and variance rates in 1/s, one row per hypothetical candidate.
-            """
+        def checked_context(TL, sInd, fZ, JEZ, mode, TK):
+            """Validate the target list before evaluating reference conditions."""
             if TL is not self.TargetList:
                 raise ValueError("TargetList does not match survey.")
 
-            sInds = np.atleast_1d(sInds)
+            return reference_context(TL, sInd, fZ, JEZ, mode, TK)
 
-            if (
-                sInds.ndim != 1
-                or sInds.size == 0
-                or not np.issubdtype(sInds.dtype, np.integer)
-                or np.any(sInds < 0)
-                or np.any(sInds >= len(TL.dist))
-            ):
-                raise ValueError("Invalid target indices.")
+        def evaluate_observation(TL, **inputs):
+            """Evaluate a reference observation using initialized survey geometry."""
+            return self.get_life_detection_metrics(**inputs)
 
-            n_candidates = sInds.size
-
-            def per_candidate(value, name):
-                """Broadcast scalar reference inputs to candidates.
-
-                Args:
-                    value (array-like or None):
-                        Scalar, vector or None to broadcast.
-                    name (str):
-                        Input name for validation errors.
-
-                Returns:
-                    list or numpy.ndarray:
-                        One value for each candidate.
-                """
-                if value is None:
-                    return [None] * n_candidates
-
-                values = np.atleast_1d(value)
-
-                if values.shape == (1,):
-                    return [values[0]] * n_candidates
-
-                if values.shape != (n_candidates,):
-                    raise ValueError(f"{name} must match candidate count.")
-
-                return values
-
-            contrasts = per_candidate(dMag, "dMag")
-            separations = per_candidate(WA, "WA")
-            local_zodi = per_candidate(fZ, "fZ")
-            exozodi = per_candidate(JEZ, "JEZ")
-
-            wavelengths, bin_widths = self.OpticalSystem.get_spectral_bins_from_mode(
-                mode
-            )
-
-            signal_rows = []
-            variance_rows = []
-
-            for i, sInd in enumerate(sInds):
-                context = dict(
-                    reference_context(
-                        TL,
-                        sInd,
-                        local_zodi[i],
-                        exozodi[i],
-                        mode,
-                        TK,
-                    )
-                )
-
-                temperature = context.pop("temperature")
-                position_angle = context.pop("position_angle")
-
-                if context.get("nEZ") is None:
-                    raise ValueError("Reference observations require explicit nEZ.")
-
-                separation = separations[i].to_value(u.rad)
-                angle = position_angle.to_value(u.rad)
-
-                if (
-                    not np.isfinite(separation)
-                    or separation < 0
-                    or not np.isfinite(angle)
-                ):
-                    raise ValueError("Invalid planet sky position.")
-
-                planet_position = (
-                    np.array(
-                        [
-                            [
-                                separation * np.cos(angle),
-                                separation * np.sin(angle),
-                            ]
-                        ]
-                    )
-                    * u.rad
-                )
-
-                stellar_spectrum = TL.blackbody_photon_flux_density(
-                    wavelengths,
-                    TL.Teff[sInd],
-                    TL.radius[sInd],
-                    TL.dist[sInd],
-                )
-
-                planet_spectrum = TL.PlanetPhysicalModel.get_spectrum_from_dmag(
-                    wavelengths,
-                    bin_widths,
-                    stellar_spectrum,
-                    contrasts[i],
-                    temperature,
-                )
-
-                result = self.get_life_detection_metrics(
-                    sInd=int(sInd),
-                    wavelengths=wavelengths,
-                    bin_widths=bin_widths,
-                    planet_sky_positions=planet_position,
-                    planet_spectral_fluxes=planet_spectrum,
-                    stellar_angular_radius=TL.diameter[sInd] / 2,
-                    stellar_spectral_flux=stellar_spectrum[0],
-                    mode=mode,
-                    integration_time=1 * u.s,
-                    **context,
-                )
-
-                signal_rows.append(result["signal_rates"])
-                variance_rows.append(result["noise_variance_rates"])
-
-            return (
-                np.concatenate(signal_rows, axis=0),
-                np.concatenate(variance_rows, axis=0),
-            )
-
-        return provider
+        return self.OpticalSystem.make_life_rate_provider(
+            checked_context,
+            evaluate_observation=evaluate_observation,
+        )
 
     def get_life_target_detection_metrics(
         self,

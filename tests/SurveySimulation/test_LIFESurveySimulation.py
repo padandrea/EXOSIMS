@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import astropy.units as u
 import numpy as np
 
+from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.SurveySimulation import SurveySimulation
 from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
@@ -564,6 +565,124 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 rtol=1e-12,
                 atol=0,
             )
+
+    def test_independent_life_reference_rate_provider(self):
+        """Verify standalone and survey reference providers agree."""
+        survey, inputs = _detection_case()
+        OS = survey.OpticalSystem
+
+        TL = LIFETargetList.__new__(LIFETargetList)
+        TL.Teff = np.array([5772.0]) * u.K
+        TL.radius = np.array([1.0]) * u.Rsun
+        TL.dist = np.array([10.0]) * u.pc
+        TL.L = np.array([1.0])
+        TL.diameter = (2 * (TL.radius / TL.dist).decompose().value * u.rad).to(u.mas)
+
+        TL.PlanetPhysicalModel = LIFEPlanetPhysicalModel(verbose=False)
+        TL.ZodiacalLight = LIFEZodiacalLight(verbose=False)
+        TL.OpticalSystem = OS
+
+        survey.TargetList = TL
+        survey.ZodiacalLight = TL.ZodiacalLight
+
+        # Restore the physical zodiacal-light calculation.
+        del survey.get_life_zodiacal_rates
+
+        wavelengths = inputs["wavelengths"]
+        widths = inputs["bin_widths"]
+        mode = inputs["mode"]
+
+        sky_positions, pixel_solid_angles = LIFESurveySimulation.make_life_sky_grid(
+            half_width=3.0e-6 * u.rad,
+            pixels_per_axis=32,
+        )
+
+        survey_context = {
+            "temperature": 288 * u.K,
+            "position_angle": 0 * u.deg,
+            "sky_positions": sky_positions,
+            "pixel_solid_angles": pixel_solid_angles,
+            "rotation_angles": inputs["rotation_angles"],
+            "local_zodi_longitude": inputs["local_zodi_longitude"],
+            "local_zodi_latitude": inputs["local_zodi_latitude"],
+            "detector_pixels_per_output": inputs["detector_pixels_per_output"],
+            "nEZ": 1.0,
+        }
+
+        standalone_context = dict(survey_context)
+        rotation_angles = standalone_context.pop("rotation_angles")
+
+        standalone_context["collector_positions"] = (
+            LIFEObservatory.calculate_collector_positions(
+                rotation_angles,
+                nulling_baseline=14.5 * u.m,
+                baseline_ratio=6.0,
+                nulling_baseline_range=(10.0, 100.0),
+                imaging_baseline_range=None,
+            )
+        )
+
+        sInds = np.array([0, 0])
+        dMag = np.array([15.0, 20.0])
+        WA = 100 * u.mas
+
+        fZ = 1.0 / u.arcsec**2
+        JEZ = 1.0 * u.photon / (u.s * u.m**2 * u.arcsec**2)
+
+        with patch.object(
+            OS,
+            "get_spectral_bins_from_mode",
+            return_value=(wavelengths, widths),
+        ):
+            OS.life_rate_provider = survey.make_life_rate_provider(
+                lambda *args: survey_context
+            )
+
+            survey_rates = OS._get_life_spectral_rates(
+                TL, sInds, fZ, JEZ, dMag, WA, mode, None
+            )
+
+            survey_times = OS.calc_intTime(TL, sInds, fZ, JEZ, dMag, WA, mode)
+
+            # Replace the survey-dependent provider.
+            OS.life_rate_provider = OS.make_life_rate_provider(
+                lambda *args: standalone_context
+            )
+
+            del survey
+
+            standalone_rates = OS._get_life_spectral_rates(
+                TL, sInds, fZ, JEZ, dMag, WA, mode, None
+            )
+
+            standalone_times = OS.calc_intTime(TL, sInds, fZ, JEZ, dMag, WA, mode)
+
+        expected_shape = (
+            sInds.size,
+            rotation_angles.size * wavelengths.size,
+        )
+
+        for expected, actual in zip(survey_rates, standalone_rates):
+            self.assertEqual(expected.shape, expected_shape)
+            self.assertEqual(actual.shape, expected_shape)
+
+            np.testing.assert_allclose(
+                actual.to_value(1 / u.s),
+                expected.to_value(1 / u.s),
+                rtol=1e-12,
+                atol=0,
+            )
+
+        np.testing.assert_allclose(
+            standalone_times.to_value(u.s),
+            survey_times.to_value(u.s),
+            rtol=1e-12,
+            atol=0,
+        )
+
+        self.assertTrue(np.all(np.isfinite(standalone_times.value)))
+        self.assertTrue(np.all(standalone_times > 0 * u.s))
+        self.assertGreater(standalone_times[1], standalone_times[0])
 
     def test_life_target_detection_metrics(self):
         """Generate observation inputs directly from physical LIFE modules."""
