@@ -2,6 +2,8 @@
 
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 import astropy.units as u
@@ -52,6 +54,37 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         self.assertIsNotNone(pop.PlanetPhysicalModel)
         self.assertFalse(pop.scaleOrbits)
         self.assertFalse(pop.constrainOrbits)
+
+    def test_str(self):
+        """Verify the inherited string representation and ICD attributes."""
+        pop = LIFEPlanetPopulation(**self.specs)
+
+        required_attributes = [
+            "PlanetPhysicalModel",
+            "arange",
+            "erange",
+            "Irange",
+            "Orange",
+            "wrange",
+            "prange",
+            "Rprange",
+            "Mprange",
+            "rrange",
+            "scaleOrbits",
+            "constrainOrbits",
+            "eta",
+        ]
+
+        output = StringIO()
+        with redirect_stdout(output):
+            result = pop.__str__()
+
+        self.assertIsInstance(result, str)
+
+        for attribute in required_attributes:
+            with self.subTest(attribute=attribute):
+                self.assertTrue(hasattr(pop, attribute))
+                self.assertIn(f"{attribute}:", output.getvalue())
 
     def test_empirical_eta_counts_empty_universes(self):
         """Count all generated universes when calculating empirical occurrence."""
