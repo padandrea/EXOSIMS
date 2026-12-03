@@ -23,6 +23,7 @@ from astropy.modeling.physical_models import BlackBody
 from unittest.mock import patch
 
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
+from astropy.time import Time
 from EXOSIMS.Completeness.LIFECompleteness import LIFECompleteness
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
@@ -1569,6 +1570,213 @@ class TestLIFETargetList(unittest.TestCase):
         )
 
         self.assertEqual(filtered.nPlans, 1)
+
+    @unittest.expectedFailure
+    def test_earth_interpolator_mission_endpoint(self):
+        """Document the inherited Earth interpolation endpoint bug."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            obs = LIFEObservatory(
+                cachedir=cache_dir,
+                forceStaticEphem=True,
+                verbose=False,
+            )
+
+            start = Time(60634.0, format="mjd", scale="tai")
+            end = start + 2.0 * u.day
+
+            obs.generate_Earth_interpolator(start, end, 0.1)
+
+            positions = obs.get_Earth_position(
+                np.array([end.mjd]),
+                eclip=True,
+            )
+
+            self.assertTrue(np.all(np.isfinite(positions)))
+
+    def test_full_life_observatory_integration(self):
+        """Verify reference geometry, inherited L2 orbit and target visibility."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs["forceStaticEphem"] = False
+        specs["missionStart"] = 60634.0
+
+        # Follow the inherited SurveySimulation initialization order.
+        su = LIFESimulatedUniverse(**deepcopy(specs))
+        obs = LIFEObservatory(**deepcopy(specs))
+
+        # Require JPL ephemerides rather than the legacy static fallback.
+        self.assertTrue(obs.havejplephem)
+
+        tl = su.TargetList
+        mode = tl.filter_mode
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 2)
+
+        # Verify that both modules use the same mission geometry.
+        self.assertEqual(obs.nulling_baseline, 20.0 * u.m)
+        self.assertEqual(obs.imaging_baseline, 120.0 * u.m)
+        self.assertEqual(obs.baseline_ratio, 6.0)
+
+        self.assertEqual(
+            obs.nulling_baseline_range,
+            (10.0 * u.m, 100.0 * u.m),
+        )
+
+        self.assertIsNone(obs.imaging_baseline_range)
+
+        angles = (
+            np.asarray(specs["life_reference_observation"]["rotation_angles_deg"])
+            * u.deg
+        )
+
+        positions = obs.get_collector_positions(angles)
+
+        self.assertEqual(positions.shape, (3, 4, 2))
+        self.assertEqual(positions.unit, u.m)
+
+        np.testing.assert_allclose(
+            positions[0].to_value(u.m),
+            [
+                [-10.0, -60.0],
+                [-10.0, 60.0],
+                [10.0, -60.0],
+                [10.0, 60.0],
+            ],
+            atol=1e-12,
+        )
+
+        for sInd in range(tl.nStars):
+            with self.subTest(target=sInd):
+                context = tl.life_reference_context(
+                    tl,
+                    sInd,
+                    None,
+                    None,
+                    mode,
+                    None,
+                )
+
+                np.testing.assert_allclose(
+                    context["collector_positions"].to_value(u.m),
+                    positions.to_value(u.m),
+                    rtol=0,
+                    atol=1e-12,
+                )
+
+        # Evaluate the inherited L2 halo orbit over a short interval.
+        start = Time(
+            specs["missionStart"],
+            format="mjd",
+            scale="tai",
+        )
+
+        end = start + 2.0 * u.day
+
+        # Avoid the known upstream interpolation endpoint bug.
+        times = start + np.array([0.1, 1.0, 1.9]) * u.day
+
+        positions_ecliptic = obs.orbit(times, eclip=True)
+
+        self.assertEqual(positions_ecliptic.shape, (3, 3))
+        self.assertEqual(positions_ecliptic.unit, u.AU)
+        self.assertTrue(np.all(np.isfinite(positions_ecliptic.value)))
+
+        # L2 remains approximately one astronomical unit from the Sun.
+        heliocentric_distances = np.linalg.norm(
+            positions_ecliptic.to_value(u.AU),
+            axis=1,
+        )
+
+        self.assertTrue(np.all(heliocentric_distances > 0.9))
+        self.assertTrue(np.all(heliocentric_distances < 1.1))
+
+        self.assertGreater(
+            np.linalg.norm(
+                (positions_ecliptic[-1] - positions_ecliptic[0]).to_value(u.AU)
+            ),
+            0.0,
+        )
+
+        # Exercise the Earth interpolator used by SurveySimulation.
+        obs.generate_Earth_interpolator(
+            start,
+            end,
+            0.1,
+        )
+
+        self.assertTrue(obs.has_earth_pos_interp)
+
+        positions_equatorial = obs.orbit(times)
+
+        self.assertEqual(positions_equatorial.shape, (3, 3))
+        self.assertEqual(positions_equatorial.unit, u.AU)
+        self.assertTrue(np.all(np.isfinite(positions_equatorial.value)))
+
+        np.testing.assert_allclose(
+            np.linalg.norm(
+                positions_equatorial.to_value(u.AU),
+                axis=1,
+            ),
+            heliocentric_distances,
+            rtol=1e-5,
+        )
+
+        # Use the conventional SurveySimulation keepout input format.
+        ko_keys = [
+            "koAngles_Sun",
+            "koAngles_Moon",
+            "koAngles_Earth",
+            "koAngles_Small",
+        ]
+
+        koangles = np.asarray(
+            [[mode["syst"][key] for key in ko_keys]],
+            dtype=float,
+        )
+
+        sInds = np.arange(tl.nStars)
+
+        visibility = obs.keepout(
+            tl,
+            sInds,
+            times[0:1],
+            koangles,
+        )
+
+        self.assertEqual(
+            visibility.shape,
+            (1, tl.nStars, 1),
+        )
+
+        self.assertEqual(visibility.dtype, np.dtype(bool))
+
+        # Verify that inherited keepout responds to angular constraints.
+        unrestricted = np.tile(
+            [0.0, 180.0],
+            (1, 4, 1),
+        )
+
+        unrestricted_visibility = obs.keepout(
+            tl,
+            sInds,
+            times[0:1],
+            unrestricted,
+        )
+
+        self.assertTrue(np.all(unrestricted_visibility))
+
+        restricted = unrestricted.copy()
+        restricted[0, 0] = [180.0, 180.0]
+
+        restricted_visibility = obs.keepout(
+            tl,
+            sInds,
+            times[0:1],
+            restricted,
+        )
+
+        self.assertFalse(np.any(restricted_visibility))
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
