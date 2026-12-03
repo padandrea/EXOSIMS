@@ -2072,6 +2072,178 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertEqual(tk.currentTimeNorm, initial_time)
         self.assertEqual(survey.DRM, [])
 
+    def test_full_life_observation_detection(self):
+        """Execute a physical observation and allocate mission time."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            seed=42,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        obs = survey.Observatory
+
+        mode = tl.filter_mode
+
+        sInd = 0
+        duration = 1.0 * u.day
+
+        pInds = np.flatnonzero(su.plan2star == sInd)
+        other_indices = np.flatnonzero(su.plan2star != sInd)
+
+        initial_positions = su.r.copy()
+        initial_time = tk.currentTimeNorm.copy()
+        initial_absolute_time = tk.currentTimeAbs.copy()
+        initial_obs_time = tk.exoplanetObsTime.copy()
+
+        overhead = obs.settlingTime + mode["syst"]["ohTime"]
+
+        expected_allocation = duration * mode["timeMultiplier"] + overhead
+
+        (
+            detected,
+            fZ,
+            JEZ,
+            system_params,
+            snr,
+            false_alarm,
+        ) = survey.observation_detection(
+            sInd,
+            duration,
+            mode,
+        )
+
+        # Verify mission-time and observing-budget advancement.
+        self.assertAlmostEqual(
+            (tk.currentTimeNorm - initial_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.currentTimeAbs - initial_absolute_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+            places=9,
+        )
+
+        self.assertAlmostEqual(
+            (tk.exoplanetObsTime - initial_obs_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        expected_last_midpoint = (
+            initial_time + overhead + duration - duration / (2.0 * survey.ntFlux)
+        )
+
+        self.assertAlmostEqual(
+            survey.propagTimes[sInd].to_value(u.day),
+            expected_last_midpoint.to_value(u.day),
+        )
+
+        # Verify physical detection results.
+        self.assertEqual(snr.shape, (pInds.size,))
+        self.assertTrue(np.all(np.isfinite(snr)))
+        self.assertTrue(np.all(snr > 0))
+
+        np.testing.assert_array_equal(
+            detected,
+            (snr >= mode["SNR"]).astype(int),
+        )
+
+        self.assertFalse(false_alarm)
+
+        # Verify conventional diagnostic units and values.
+        self.assertTrue(fZ.unit.is_equivalent(survey.fZ_unit))
+        self.assertTrue(np.isfinite(fZ.value))
+        self.assertGreater(fZ.value, 0)
+
+        self.assertTrue(JEZ.unit.is_equivalent(survey.JEZ_unit))
+
+        expected_jez = (su.nEZ[pInds] * tl.JEZ0[mode["hex"]][sInd]).to(survey.JEZ_unit)
+
+        np.testing.assert_allclose(
+            JEZ.to_value(survey.JEZ_unit),
+            expected_jez.value,
+            rtol=1e-12,
+        )
+
+        self.assertEqual(
+            system_params["WA"].shape,
+            (pInds.size,),
+        )
+
+        self.assertTrue(np.all(np.isnan(system_params["dMag"])))
+
+        # Verify the inherited detection-record structure.
+        np.testing.assert_array_equal(
+            survey.lastDetected[sInd, 0],
+            detected == 1,
+        )
+
+        np.testing.assert_allclose(
+            survey.lastDetected[sInd, 3],
+            system_params["WA"].to_value(u.arcsec),
+        )
+
+        # Only the observed planetary system is propagated.
+        self.assertFalse(
+            np.allclose(
+                su.r[pInds].to_value(u.AU),
+                initial_positions[pInds].to_value(u.AU),
+            )
+        )
+
+        np.testing.assert_array_equal(
+            su.r[other_indices].to_value(u.AU),
+            initial_positions[other_indices].to_value(u.AU),
+        )
+
+        # Failed time allocation must not propagate planets.
+        previous_time = tk.currentTimeNorm.copy()
+        previous_obs_time = tk.exoplanetObsTime.copy()
+        previous_positions = su.r.copy()
+        previous_propag_times = survey.propagTimes.copy()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Could not allocate",
+        ):
+            survey.observation_detection(
+                sInd,
+                100.0 * u.day,
+                mode,
+            )
+
+        self.assertEqual(tk.currentTimeNorm, previous_time)
+        self.assertEqual(tk.exoplanetObsTime, previous_obs_time)
+
+        np.testing.assert_array_equal(
+            su.r.to_value(u.AU),
+            previous_positions.to_value(u.AU),
+        )
+
+        np.testing.assert_array_equal(
+            survey.propagTimes.to_value(u.day),
+            previous_propag_times.to_value(u.day),
+        )
+
+        # DRM entries are created by the outer survey loop.
+        self.assertEqual(survey.DRM, [])
+
     def test_full_life_temporal_detection_metrics(self):
         """Integrate physical LIFE sensitivity over evolving geometry."""
         specs = self.make_full_life_target_list_specs()

@@ -260,6 +260,187 @@ class LIFESurveySimulation(SurveySimulation):
             evaluate_observation=evaluate_observation,
         )
 
+    def observation_detection(self, sInd, intTime, mode):
+        """Execute a photon-noise-limited LIFE detection observation.
+
+        Args:
+            sInd (int):
+                Index of the observed target star.
+            intTime (astropy.units.Quantity):
+                Positive science integration time.
+            mode (dict):
+                EXOSIMS detection observing mode.
+
+        Returns:
+            tuple:
+                Integer detection status per planet, local-zodi
+                diagnostic in 1 / arcsec2, exozodi reference intensity
+                in photon / (s m2 arcsec2), averaged system parameters,
+                per-planet SNR, and false-alarm status.
+
+        Notes:
+            Uses deterministic SNR-threshold detection. The scalar
+            zodiacal quantities are compatibility diagnostics only.
+            Physical noise is calculated from spectral photon rates.
+
+            False alarms and revisit scheduling are not yet modeled.
+            Empty planetary systems are not yet supported.
+        """
+        TL = self.TargetList
+        SU = self.SimulatedUniverse
+        TK = self.TimeKeeping
+        Obs = self.Observatory
+        ZL = self.ZodiacalLight
+
+        if (
+            not isinstance(sInd, (int, np.integer))
+            or isinstance(sInd, (bool, np.bool_))
+            or sInd < 0
+            or sInd >= TL.nStars
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        if not isinstance(intTime, u.Quantity):
+            raise TypeError("intTime must have time units.")
+
+        duration = intTime.to_value(u.day)
+
+        if np.ndim(duration) != 0 or not np.isfinite(duration) or duration <= 0:
+            raise ValueError("intTime must be finite and positive.")
+
+        if self.ntFlux < 1:
+            raise ValueError("ntFlux must be positive.")
+
+        threshold = float(mode["SNR"])
+
+        if not np.isfinite(threshold) or threshold <= 0:
+            raise ValueError("Detection SNR must be finite and positive.")
+
+        local_model = mode.get(
+            "LIFE_local_zodi_model",
+            "mennesson",
+        )
+
+        if local_model not in ("mennesson", "darwinsim"):
+            raise ValueError(
+                "Time-dependent LIFE observations require "
+                "Mennesson or Darwinsim local zodiacal light."
+            )
+
+        pInds = np.flatnonzero(SU.plan2star == sInd)
+
+        if pInds.size == 0:
+            raise NotImplementedError(
+                "Empty-system observation execution is not yet supported."
+            )
+
+        dust_levels = np.asarray(SU.nEZ[pInds], dtype=float)
+
+        if (
+            not np.all(np.isfinite(dust_levels))
+            or np.any(dust_levels < 0)
+            or not np.all(dust_levels == dust_levels[0])
+        ):
+            raise ValueError("Expected one finite, nonnegative system dust level.")
+
+        config = TL._outspec.get("life_reference_observation")
+
+        if config is None:
+            raise ValueError("LIFE observation configuration is required.")
+
+        context = TL.life_reference_context(
+            TL,
+            sInd,
+            None,
+            None,
+            mode,
+            TK,
+        )
+
+        rotation_angles = u.Quantity(
+            config["rotation_angles_deg"],
+            u.deg,
+        )
+
+        multiplier = float(mode["timeMultiplier"])
+
+        if not np.isfinite(multiplier) or multiplier < 1:
+            raise ValueError("timeMultiplier must be finite and at least one.")
+
+        overhead = Obs.settlingTime + mode["syst"]["ohTime"]
+
+        if not np.isfinite(overhead.to_value(u.day)) or overhead < 0 * u.day:
+            raise ValueError("Observation overhead must be finite and nonnegative.")
+
+        exposure_start = TK.currentTimeNorm.copy() + overhead
+
+        allocated_time = intTime.to(u.day) * multiplier + overhead
+
+        first_midpoint = exposure_start + intTime / (2.0 * self.ntFlux)
+
+        if first_midpoint < self.propagTimes[sInd]:
+            raise ValueError("Observation would require backward orbital propagation.")
+
+        # Preserve the conventional EXOSIMS time-allocation interface.
+        success = TK.allocate_time(allocated_time, True)
+
+        if not success:
+            raise RuntimeError(
+                f"Could not allocate LIFE detection time " f"({allocated_time})."
+            )
+
+        result = self.get_life_temporal_detection_metrics(
+            sInd,
+            intTime,
+            mode,
+            exposure_start=exposure_start,
+            rotation_angles=rotation_angles,
+            sky_positions=context["sky_positions"],
+            pixel_solid_angles=context["pixel_solid_angles"],
+            detector_pixels_per_output=context["detector_pixels_per_output"],
+            rotation_fractions=context["rotation_fractions"],
+        )
+
+        snr = result["snr"]
+        detected = (snr >= threshold).astype(int)
+
+        system_params = result["system_params"]
+
+        # Conventional scalar local-zodi diagnostic at the mode's
+        # reference wavelength, using the actual selected dust model.
+        flux_density = mode["F0"] / mode["deltaLam"]
+
+        fz_samples = []
+
+        for longitude, latitude in zip(
+            result["local_zodi_longitudes"],
+            result["local_zodi_latitudes"],
+        ):
+            radiance = ZL.get_local_zodi_spectral_radiance(
+                mode["lam"],
+                longitude,
+                latitude,
+                model=local_model,
+            )[0]
+
+            fz_samples.append((radiance / flux_density).to(self.fZ_unit))
+
+        fZ = np.mean(u.Quantity(fz_samples))
+
+        # Reference exozodi intensity at 1 AU, not the integrated
+        # photon rate of the full thermal disk.
+        JEZ = (dust_levels * TL.JEZ0[mode["hex"]][sInd]).to(self.JEZ_unit)
+
+        # Preserve the inherited detection-record structure.
+        self.lastDetected[sInd, :] = [
+            detected == 1,
+            JEZ.flatten(),
+            system_params["dMag"],
+            system_params["WA"].to_value(u.arcsec),
+        ]
+
+        return detected, fZ, JEZ, system_params, snr, False
+
     def get_life_temporal_detection_metrics(
         self,
         sInd: int,
@@ -365,6 +546,7 @@ class LIFESurveySimulation(SurveySimulation):
             raise ValueError("Exposure would require backward orbital propagation.")
 
         interval_snr = np.zeros((self.ntFlux, pInds.size))
+        system_params = []
 
         longitudes = np.zeros(self.ntFlux) * u.deg
         latitudes = np.zeros(self.ntFlux) * u.deg
@@ -386,6 +568,8 @@ class LIFESurveySimulation(SurveySimulation):
 
             self.propagTimes[sInd] = midpoint
 
+            system_params.append(SU.dump_system_params(sInd))
+
             result = self.get_life_target_detection_metrics(
                 sInd=sInd,
                 wavelengths=wavelengths,
@@ -406,8 +590,14 @@ class LIFESurveySimulation(SurveySimulation):
             longitudes[k] = longitude
             latitudes[k] = latitude
 
+        averaged_params = {
+            key: sum(params[key] for params in system_params) / self.ntFlux
+            for key in system_params[0]
+        }
+
         return {
             "planet_indices": pInds,
+            "system_params": averaged_params,
             "snr": np.sqrt(np.sum(interval_snr**2, axis=0)),
             "interval_snr": interval_snr,
             "midpoint_times": midpoint_times,
