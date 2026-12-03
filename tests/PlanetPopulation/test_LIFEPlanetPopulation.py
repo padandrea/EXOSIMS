@@ -5,6 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import astropy.units as u
 import numpy as np
@@ -120,6 +121,148 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         self.assertEqual(pop._outspec["ppop_sha256"], pop.ppop_sha256)
         self.assertTrue(pop._outspec["ppop_ranges_are_empirical"])
         self.assertEqual(pop._outspec["ppop_catalog"], str(self.path.resolve()))
+
+    def test_indexed_physical_population_access(self):
+        """Preserve physical properties, identifiers and empty systems."""
+        self.header.extend("Porb thetap rp AngSep Abond AgeomMIR Tp Ds z".split())
+
+        physical_rows = []
+
+        for row in self.rows:
+            a = row[3]
+            e = row[4]
+            inclination = row[5]
+            periapsis = row[7]
+
+            orbital_radius = a * (1.0 - e)
+            distance_pc = 10.0
+            separation = (
+                orbital_radius
+                / distance_pc
+                * np.hypot(
+                    np.cos(periapsis),
+                    np.sin(periapsis) * np.cos(inclination),
+                )
+            )
+
+            physical_rows.append(
+                (
+                    *row,
+                    365.25 * a**1.5,
+                    0.0,
+                    orbital_radius,
+                    separation,
+                    0.3,
+                    0.05,
+                    288.0,
+                    distance_pc,
+                    3.0,
+                )
+            )
+
+        self.rows = physical_rows
+        self.write_catalog()
+
+        specs = dict(self.specs)
+        specs["ppop_nstars"] = 3
+
+        pop = LIFEPlanetPopulation(**specs)
+
+        direct = LIFEPlanetPopulation.load_ppop_universe(
+            self.path,
+            0,
+            total_universes=3,
+        )
+
+        indexed = pop.get_ppop_universe(0)
+
+        self.assertEqual(set(indexed), set(direct))
+        self.assertEqual(indexed["universe_id"], 0)
+
+        for name in direct:
+            with self.subTest(field=name):
+                if isinstance(direct[name], u.Quantity):
+                    np.testing.assert_array_equal(
+                        indexed[name].to_value(direct[name].unit),
+                        direct[name].value,
+                    )
+                else:
+                    np.testing.assert_array_equal(
+                        indexed[name],
+                        direct[name],
+                    )
+
+        np.testing.assert_array_equal(indexed["Nstar"], [0, 0])
+
+        np.testing.assert_allclose(
+            indexed["Rp"].to_value(u.earthRad),
+            [1.0, 2.0],
+        )
+
+        np.testing.assert_allclose(
+            indexed["planet_sky_positions"][0].to_value(u.arcsec),
+            [0.1, 0.0],
+            atol=1e-12,
+        )
+
+        indexed["Rp"][0] = 99.0 * u.earthRad
+
+        with patch.object(
+            Path,
+            "open",
+            side_effect=AssertionError("P-Pop catalog reopened."),
+        ):
+            first = pop.get_ppop_universe(0)
+            empty = pop.get_ppop_universe(1)
+            second = pop.get_ppop_universe(2)
+
+            systems_a = pop.get_ppop_systems(0)
+            systems_b = pop.get_ppop_systems(1)
+            systems_c = pop.get_ppop_systems(2)
+
+        np.testing.assert_allclose(
+            first["Rp"].to_value(u.earthRad),
+            [1.0, 2.0],
+        )
+
+        self.assertEqual(empty["planet_sky_positions"].shape, (0, 2))
+        np.testing.assert_array_equal(second["Nstar"], [1])
+
+        for systems, counts in (
+            (systems_a, [2, 0, 0]),
+            (systems_b, [0, 0, 1]),
+            (systems_c, [0, 0, 0]),
+        ):
+            with self.subTest(counts=counts):
+                self.assertEqual(
+                    [system["universe_id"] for system in systems],
+                    [0, 1, 2],
+                )
+                self.assertEqual(
+                    [len(system["Rp"]) for system in systems],
+                    counts,
+                )
+
+        np.testing.assert_allclose(systems_a[0]["nEZ"], [3.0, 3.0])
+        np.testing.assert_allclose(
+            systems_b[2]["Tp"].to_value(u.K),
+            [288.0],
+        )
+
+        with self.assertRaisesRegex(ValueError, "universe ID"):
+            pop.get_ppop_universe(3)
+
+        with self.assertRaisesRegex(ValueError, "star index"):
+            pop.get_ppop_systems(3)
+
+    def test_physical_access_requires_complete_catalog(self):
+        """Allow metadata initialization but reject missing physical inputs."""
+        pop = LIFEPlanetPopulation(**self.specs)
+
+        self.assertEqual(pop.ppop_planet_count, 3)
+
+        with self.assertRaisesRegex(ValueError, "Missing P-Pop columns"):
+            pop.get_ppop_universe(0)
 
     def test_no_fallback_random_generator(self):
         """Ensure generation methods cannot silently draw new planets."""

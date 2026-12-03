@@ -1,20 +1,24 @@
-"""EXOSIMS PlanetPopulation metadata adapter for fixed P-Pop catalogs.
+"""EXOSIMS PlanetPopulation adapter for fixed P-Pop catalogs.
 
-This class does not implement the Kammerer-Quanz P-Pop generator or PDFs.
-Planet realizations come exclusively from LIFESimulatedUniverse.
+Provides catalog metadata and physical planetary-system snapshots without
+implementing the Kammerer-Quanz P-Pop generator or occurrence-rate PDFs.
 """
 
 import csv
 import hashlib
 from pathlib import Path
 
+import astropy.units as u
 import numpy as np
 
 from EXOSIMS.Prototypes.PlanetPopulation import PlanetPopulation
 
 
 class LIFEPlanetPopulation(PlanetPopulation):
-    """Expose fixed-catalog metadata to the EXOSIMS population interface.
+    """Expose fixed-catalog metadata and planetary systems to EXOSIMS.
+
+    Physical planetary data are loaded on demand and indexed by original
+    P-Pop universe and stellar identifiers.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -214,17 +218,357 @@ class LIFEPlanetPopulation(PlanetPopulation):
         self._outspec["ppop_ranges_are_empirical"] = True
 
     @staticmethod
+    def _read_ppop_rows(catalog_path):
+        """Read planetary records from a complete P-Pop catalog.
+
+        Args:
+            catalog_path (str or pathlib.Path):
+                Original P-Pop text catalog.
+
+        Yields:
+            dict:
+                One original planetary record.
+
+        Raises:
+            ValueError:
+                The catalog header is missing required planetary properties.
+        """
+        required = {
+            "Nuniverse",
+            "Nstar",
+            "name",
+            "Rp",
+            "Mp",
+            "Porb",
+            "ap",
+            "ep",
+            "ip",
+            "Omegap",
+            "omegap",
+            "thetap",
+            "rp",
+            "AngSep",
+            "Abond",
+            "AgeomVIS",
+            "AgeomMIR",
+            "Tp",
+            "Ds",
+            "z",
+        }
+
+        path = Path(catalog_path).expanduser()
+
+        with path.open(encoding="utf-8") as stream:
+            if not stream.readline():
+                raise ValueError("P-Pop catalog has no first header.")
+
+            header = stream.readline().rstrip("\r\n\t").split("\t")
+            missing = required.difference(header)
+            if missing:
+                raise ValueError(f"Missing P-Pop columns: {sorted(missing)}")
+
+            for row in csv.DictReader(stream, fieldnames=header, delimiter="\t"):
+                if row and row["Nuniverse"]:
+                    yield row
+
+    @staticmethod
+    def _decode_ppop_rows(rows):
+        """Convert P-Pop planetary records into physical arrays.
+
+        Args:
+            rows (list of dict):
+                Original planetary records.
+
+        Returns:
+            dict:
+                Per-planet arrays containing original stellar identifiers,
+                physical properties, orbital elements and projected angular
+                positions. Physical quantities use Astropy units.
+                The angular positions have shape (n_planets, 2).
+        """
+
+        def numeric(column):
+            """Read finite numerical values from the selected rows.
+
+            Args:
+                column (str):
+                    Name of the source catalog column.
+
+            Returns:
+                numpy.ndarray:
+                    Finite numerical values from selected rows.
+            """
+            data = np.array([float(row[column]) for row in rows])
+            if not np.all(np.isfinite(data)):
+                raise ValueError(f"Invalid P-Pop values in {column}.")
+            return data
+
+        nstar = np.array([int(row["Nstar"]) for row in rows], dtype=int)
+        if np.any(nstar < 0):
+            raise ValueError("Negative P-Pop star index.")
+
+        radius = numeric("Rp")
+        mass = numeric("Mp")
+        period = numeric("Porb")
+        a = numeric("ap")
+        e = numeric("ep")
+        i = numeric("ip")
+        omega_node = numeric("Omegap")
+        omega_peri = numeric("omegap")
+        true_anomaly = numeric("thetap")
+        orbital_radius = numeric("rp")
+        distance_pc = numeric("Ds")
+        temperature = numeric("Tp")
+        zodi = numeric("z")
+        bond_albedo = numeric("Abond")
+        visible_albedo = numeric("AgeomVIS")
+        mir_albedo = numeric("AgeomMIR")
+
+        if (
+            np.any(radius <= 0)
+            or np.any(mass <= 0)
+            or np.any(period <= 0)
+            or np.any(a <= 0)
+            or np.any((e < 0) | (e >= 1))
+            or np.any(orbital_radius <= 0)
+            or np.any(distance_pc <= 0)
+            or np.any(temperature <= 0)
+            or np.any(zodi < 0)
+            or np.any((bond_albedo < 0) | (bond_albedo > 1))
+            or np.any((visible_albedo < 0) | (visible_albedo > 1))
+            or np.any((mir_albedo < 0) | (mir_albedo > 1))
+        ):
+            raise ValueError("Nonphysical P-Pop planetary properties.")
+
+        argument = omega_peri + true_anomaly
+
+        x_au = orbital_radius * (
+            np.cos(omega_node) * np.cos(argument)
+            - np.sin(omega_node) * np.sin(argument) * np.cos(i)
+        )
+        y_au = orbital_radius * (
+            np.sin(omega_node) * np.cos(argument)
+            + np.cos(omega_node) * np.sin(argument) * np.cos(i)
+        )
+
+        # One AU at one pc subtends approximately one arcsecond.
+        sky_arcsec = np.column_stack((x_au / distance_pc, y_au / distance_pc))
+        sky_positions = (sky_arcsec * u.arcsec).to(u.rad)
+
+        return {
+            "Nstar": nstar,
+            "name": np.array([row["name"] for row in rows], dtype=str),
+            "Rp": radius * u.earthRad,
+            "Mp": mass * u.earthMass,
+            "Porb": period * u.day,
+            "a": a * u.AU,
+            "e": e,
+            "I": i * u.rad,
+            "O": omega_node * u.rad,
+            "w": omega_peri * u.rad,
+            "nu": true_anomaly * u.rad,
+            "r_orbit": orbital_radius * u.AU,
+            "AngSep": numeric("AngSep") * u.arcsec,
+            "Abond": bond_albedo,
+            "p": visible_albedo,
+            "AgeomMIR": mir_albedo,
+            "Tp": temperature * u.K,
+            "nEZ": zodi,
+            "star_distance": distance_pc * u.pc,
+            "planet_sky_positions": sky_positions,
+        }
+
+    @staticmethod
+    def load_ppop_universe(catalog_path, universe_id, total_universes=None):
+        """Read one universe directly from a P-Pop catalog.
+
+        Args:
+            catalog_path (str or pathlib.Path):
+                Original P-Pop text catalog.
+            universe_id (int):
+                Zero-based universe identifier.
+            total_universes (int or None):
+                Explicit universe count, including empty universes.
+
+        Returns:
+            dict:
+                Universe identifier and physical planetary arrays.
+        """
+        if isinstance(universe_id, (bool, np.bool_)) or not isinstance(
+            universe_id, (int, np.integer)
+        ):
+            raise TypeError("universe_id must be an integer.")
+        if universe_id < 0:
+            raise ValueError("universe_id must be nonnegative.")
+
+        if total_universes is not None:
+            if (
+                isinstance(total_universes, (bool, np.bool_))
+                or not isinstance(total_universes, (int, np.integer))
+                or total_universes <= universe_id
+            ):
+                raise ValueError("Invalid total_universes.")
+
+        rows = [
+            row
+            for row in LIFEPlanetPopulation._read_ppop_rows(catalog_path)
+            if int(row["Nuniverse"]) == universe_id
+        ]
+
+        if not rows and total_universes is None:
+            raise ValueError(
+                "No planet records for this universe. Provide "
+                "total_universes to permit an empty universe."
+            )
+
+        return {
+            "universe_id": int(universe_id),
+            **LIFEPlanetPopulation._decode_ppop_rows(rows),
+        }
+
+    def _load_ppop_data(self):
+        """Load physical catalog data once and index planetary records.
+
+        The indices preserve original P-Pop identifiers and source row order.
+        Subsequent population queries do not reopen the catalog.
+        """
+        if hasattr(self, "_ppop_data"):
+            return
+
+        rows = list(self._read_ppop_rows(self.ppop_catalog))
+        universe_ids = np.array(
+            [int(row["Nuniverse"]) for row in rows],
+            dtype=int,
+        )
+        data = self._decode_ppop_rows(rows)
+
+        if len(rows) != self.ppop_planet_count:
+            raise ValueError("P-Pop planet count differs from catalog metadata.")
+
+        if np.any((universe_ids < 0) | (universe_ids >= self.ppop_total_universes)):
+            raise ValueError("P-Pop universe ID outside configured range.")
+
+        if np.any(data["Nstar"] >= self.ppop_nstars):
+            raise ValueError("P-Pop star index outside configured range.")
+
+        universe_rows = {}
+        star_rows = {}
+
+        for index, (universe_id, star_id) in enumerate(
+            zip(universe_ids, data["Nstar"])
+        ):
+            universe_rows.setdefault(int(universe_id), []).append(index)
+            star_rows.setdefault(int(star_id), []).append(index)
+
+        self._ppop_universe_ids = universe_ids
+        self._ppop_universe_rows = {
+            key: np.asarray(indices, dtype=int)
+            for key, indices in universe_rows.items()
+        }
+        self._ppop_star_rows = {
+            key: np.asarray(indices, dtype=int) for key, indices in star_rows.items()
+        }
+        self._ppop_data = data
+
+    def _select_ppop_rows(self, universe_id, indices):
+        """Return independent copies of selected planetary records.
+
+        Args:
+            universe_id (int):
+                Original P-Pop universe identifier.
+            indices (array-like):
+                Row indices within the stored planetary arrays.
+
+        Returns:
+            dict:
+                Universe identifier and selected physical planetary arrays.
+        """
+        indices = np.asarray(indices, dtype=int)
+
+        return {
+            "universe_id": int(universe_id),
+            **{name: values[indices] for name, values in self._ppop_data.items()},
+        }
+
+    def get_ppop_universe(self, universe_id):
+        """Return all planets in one generated universe.
+
+        Args:
+            universe_id (int):
+                Original zero-based P-Pop universe identifier.
+
+        Returns:
+            dict:
+                Universe identifier and physical planetary arrays,
+                including empty arrays for a universe without planets.
+        """
+        if isinstance(universe_id, (bool, np.bool_)) or not isinstance(
+            universe_id, (int, np.integer)
+        ):
+            raise TypeError("universe_id must be an integer.")
+
+        if not 0 <= universe_id < self.ppop_total_universes:
+            raise ValueError("P-Pop universe ID outside configured range.")
+
+        self._load_ppop_data()
+
+        indices = self._ppop_universe_rows.get(int(universe_id), [])
+
+        return self._select_ppop_rows(universe_id, indices)
+
+    def get_ppop_systems(self, star_id):
+        """Return one star's planetary systems across all generated universes.
+
+        Args:
+            star_id (int):
+                Original zero-based P-Pop Nstar identifier, not a filtered
+                EXOSIMS TargetList index.
+
+        Returns:
+            list of dict:
+                One planetary-system record per generated universe, ordered
+                by universe identifier. Systems without planets contain
+                empty planetary arrays.
+        """
+        if isinstance(star_id, (bool, np.bool_)) or not isinstance(
+            star_id, (int, np.integer)
+        ):
+            raise TypeError("star_id must be an integer.")
+
+        if not 0 <= star_id < self.ppop_nstars:
+            raise ValueError("P-Pop star index outside configured range.")
+
+        self._load_ppop_data()
+
+        indices = self._ppop_star_rows.get(
+            int(star_id),
+            np.empty(0, dtype=int),
+        )
+        system_rows = {}
+
+        for index in indices:
+            universe_id = int(self._ppop_universe_ids[index])
+            system_rows.setdefault(universe_id, []).append(index)
+
+        return [
+            self._select_ppop_rows(
+                universe_id,
+                system_rows.get(universe_id, []),
+            )
+            for universe_id in range(self.ppop_total_universes)
+        ]
+
+    @staticmethod
     def _unsupported():
         """Reject independent population sampling or density evaluation.
 
         Raises:
             NotImplementedError:
-                The LIFE-specific implementation is not available.
+                Independent population generation is not supported.
         """
         raise NotImplementedError(
             "Catalog-driven LIFEPlanetPopulation has no independent sampler "
-            "or analytic occurrence-rate density. Use P-Pop catalogs through "
-            "LIFESimulatedUniverse."
+            "or analytic occurrence-rate density. Use fixed P-Pop catalogs."
         )
 
     def gen_plan_params(self, n):

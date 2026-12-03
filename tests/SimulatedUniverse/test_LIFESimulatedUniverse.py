@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 import json
 import pandas as pd
 
@@ -386,7 +387,12 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
             verbose=False,
         )
 
-        su = LIFESimulatedUniverse(**specs)
+        with patch.object(
+            LIFESimulatedUniverse,
+            "load_ppop_universe",
+            side_effect=AssertionError("Standalone catalog reader called."),
+        ):
+            su = LIFESimulatedUniverse(**specs)
 
         self.assertEqual(su.TargetList.nStars, 1)
         self.assertEqual(su.nPlans, 1)
