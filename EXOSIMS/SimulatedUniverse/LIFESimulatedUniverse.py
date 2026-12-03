@@ -216,19 +216,30 @@ class LIFESimulatedUniverse(SimulatedUniverse):
 
         # Map P-Pop stars by identifier rather than assuming original
         # Nstar indices survived EXOSIMS TargetList filtering.
-        target_names = [
-            "".join(str(name).split()).casefold() for name in self.TargetList.Name
-        ]
+        TL = self.TargetList
+        catalog = getattr(TL, "StarCatalog", TL)
+
+        target_names = ["".join(str(name).split()).casefold() for name in TL.Name]
+
+        catalog_names = ["".join(str(name).split()).casefold() for name in catalog.Name]
 
         if len(set(target_names)) != len(target_names):
             raise ValueError("TargetList contains ambiguous normalized star names.")
 
+        if len(set(catalog_names)) != len(catalog_names):
+            raise ValueError("StarCatalog contains ambiguous normalized star names.")
+
         lookup = {name: index for index, name in enumerate(target_names)}
+
+        catalog_lookup = {name: index for index, name in enumerate(catalog_names)}
+
         source_to_name = {}
         name_to_source = {}
+        catalog_indices = []
         indices = []
+        retained_rows = []
 
-        for source, name in zip(data["Nstar"], data["name"]):
+        for row, (source, name) in enumerate(zip(data["Nstar"], data["name"])):
             key = "".join(str(name).split()).casefold()
             source = int(source)
 
@@ -240,16 +251,45 @@ class LIFESimulatedUniverse(SimulatedUniverse):
             source_to_name[source] = key
             name_to_source[key] = source
 
-            if key not in lookup:
-                raise ValueError(f"P-Pop host star {name!r} is absent from TargetList.")
+            if key not in catalog_lookup:
+                raise ValueError(
+                    f"P-Pop host star {name!r} is absent from TargetList "
+                    "and original StarCatalog."
+                )
 
+            catalog_indices.append(catalog_lookup[key])
+
+            # Exclude planets around verified stars removed by target filtering.
+            if key not in lookup:
+                continue
+
+            retained_rows.append(row)
             indices.append(lookup[key])
+
+        catalog_indices = np.asarray(catalog_indices, dtype=int)
+
+        # Validate every original host, including filtered-out stars.
+        if not np.allclose(
+            data["star_distance"].to_value(u.pc),
+            catalog.dist[catalog_indices].to_value(u.pc),
+            rtol=1e-4,
+            atol=1e-4,
+        ):
+            raise ValueError("P-Pop and StarCatalog stellar distances disagree.")
+
+        retained_rows = np.asarray(retained_rows, dtype=int)
+
+        # Apply the same selection to every planetary property.
+        data = {
+            name: values if name == "universe_id" else values[retained_rows]
+            for name, values in data.items()
+        }
 
         self.plan2star = np.asarray(indices, dtype=int)
 
         if self.plan2star.size:
             catalog_dist = data["star_distance"].to_value(u.pc)
-            target_dist = self.TargetList.dist[self.plan2star].to_value(u.pc)
+            target_dist = TL.dist[self.plan2star].to_value(u.pc)
 
             if not np.allclose(
                 catalog_dist,

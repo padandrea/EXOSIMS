@@ -172,6 +172,8 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
         names=("HIP12345",),
         distances=(10.0,),
         masses=(1.0,),
+        catalog_names=None,
+        catalog_distances=None,
     ):
         """Build a LIFE orbital state with a lightweight physical TargetList."""
         universe = object.__new__(LIFESimulatedUniverse)
@@ -181,6 +183,13 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
             dist=np.asarray(distances) * u.pc,
             MsTrue=np.asarray(masses) * u.Msun,
         )
+
+        if catalog_names is not None:
+            universe.TargetList.StarCatalog = SimpleNamespace(
+                Name=np.asarray(catalog_names),
+                dist=np.asarray(catalog_distances) * u.pc,
+            )
+
         universe.Min = None
         universe.commonSystemPlane = False
         universe.fixedPlanPerStar = None
@@ -262,6 +271,129 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
         """Reject missing target stars rather than silently dropping planets."""
         with self.assertRaisesRegex(ValueError, "absent from TargetList"):
             self.make_initialized_universe(names=("OTHER",))
+
+    def test_filtered_host_planets_are_excluded(self):
+        """Retain only planets around selected and verified target stars."""
+        self.write_catalog(
+            [
+                self.planets[0],
+                dict(
+                    self.planets[0],
+                    Nstar=8,
+                    name="OTHER",
+                    Rp=3.0,
+                    Mp=8.0,
+                    Tp=250.0,
+                    z=7.0,
+                ),
+                dict(
+                    self.planets[0],
+                    Rp=2.0,
+                    Mp=5.0,
+                    Tp=300.0,
+                ),
+            ]
+        )
+
+        su = self.make_initialized_universe(
+            names=("HIP 12345",),
+            catalog_names=("OTHER", "HIP12345"),
+            catalog_distances=(10.0, 10.0),
+        )
+
+        self.assertEqual(su.nPlans, 2)
+
+        np.testing.assert_array_equal(su.plan2star, [0, 0])
+        np.testing.assert_array_equal(su.sInds, [0])
+        np.testing.assert_array_equal(su.ppop_nstar, [5, 5])
+
+        np.testing.assert_allclose(
+            su.Rp.to_value(u.earthRad),
+            [1.0, 2.0],
+        )
+
+        np.testing.assert_allclose(
+            su.Mp.to_value(u.earthMass),
+            [1.0, 5.0],
+        )
+
+        np.testing.assert_allclose(
+            su.Tp.to_value(u.K),
+            [288.0, 300.0],
+        )
+
+        np.testing.assert_allclose(
+            su.nEZ,
+            [3.0, 3.0],
+        )
+
+        self.assertEqual(su.r.shape, (2, 3))
+        self.assertEqual(su.v.shape, (2, 3))
+        self.assertEqual(su.planet_sky_positions.shape, (2, 2))
+
+        for name in su.planet_atts:
+            with self.subTest(attribute=name):
+                self.assertEqual(
+                    getattr(su, name).shape[0],
+                    su.nPlans,
+                )
+
+    def test_all_planets_removed_by_target_filtering(self):
+        """Preserve an empty realization after excluding verified hosts."""
+        su = self.make_initialized_universe(
+            names=("OTHER",),
+            catalog_names=("OTHER", "HIP12345"),
+            catalog_distances=(10.0, 10.0),
+        )
+
+        self.assertEqual(su.nPlans, 0)
+        self.assertEqual(su.plan2star.shape, (0,))
+        self.assertEqual(su.sInds.shape, (0,))
+        self.assertEqual(su.Rp.shape, (0,))
+        self.assertEqual(su.Tp.shape, (0,))
+        self.assertEqual(su.r.shape, (0, 3))
+        self.assertEqual(su.v.shape, (0, 3))
+        self.assertEqual(su.planet_sky_positions.shape, (0, 2))
+
+        su.propag_system(0, 10 * u.day)
+
+        self.assertEqual(su.nPlans, 0)
+
+    def test_unknown_original_host_is_rejected(self):
+        """Do not interpret an incompatible stellar identifier as filtering."""
+        with self.assertRaisesRegex(
+            ValueError,
+            "absent from TargetList and original StarCatalog",
+        ):
+            self.make_initialized_universe(
+                names=("OTHER",),
+                catalog_names=("OTHER", "UNRELATED"),
+                catalog_distances=(10.0, 10.0),
+            )
+
+    def test_filtered_host_distance_is_validated(self):
+        """Reject incompatible stellar distances even for excluded hosts."""
+        with self.assertRaisesRegex(
+            ValueError,
+            "StarCatalog stellar distances disagree",
+        ):
+            self.make_initialized_universe(
+                names=("OTHER",),
+                catalog_names=("OTHER", "HIP12345"),
+                catalog_distances=(10.0, 20.0),
+            )
+
+    def test_ambiguous_original_catalog_is_rejected(self):
+        """Reject duplicate normalized names in the original stellar catalog."""
+        with self.assertRaisesRegex(
+            ValueError,
+            "StarCatalog contains ambiguous",
+        ):
+            self.make_initialized_universe(
+                names=("HIP12345",),
+                catalog_names=("HIP12345", "HIP 12345"),
+                catalog_distances=(10.0, 10.0),
+            )
 
     def test_stellar_distance_mismatch(self):
         """Reject mismatched stellar catalogs."""
