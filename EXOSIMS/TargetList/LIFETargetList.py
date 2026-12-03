@@ -2,8 +2,8 @@
 
 The LIFE catalog uses physical stellar properties without reconstructing
 optical photometry. Thermal exozodi reference intensities preserve the
-EXOSIMS JEZ0 interface. Full detection-limit and completeness initialization
-remain incomplete.
+EXOSIMS JEZ0 interface. Reference thermal detection limits and population
+completeness use the LIFE-specific optical and completeness models.
 """
 
 import astropy.units as u
@@ -25,8 +25,8 @@ class LIFETargetList(TargetList):
 
     No V-band photometry is fabricated, and stellar masses are taken from LTC4.
     Catalog-only construction stops at ``calc_all_JEZ0``.
-    Full construction initializes thermal exozodi reference intensities
-    before reaching the incomplete LIFE detection-limit interface.
+    Full construction initializes thermal exozodi reference intensities,
+    reference detection limits and physical population completeness.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -594,7 +594,9 @@ class LIFETargetList(TargetList):
         planets rather than planets in the selected mission realization.
 
         The photon-noise model has no finite systematic saturation limit.
-        Population-dependent completeness is calculated separately.
+        Cutoff completeness is calculated from the planning population
+        at OpticalSystem.intCutoff. Nominal completeness is calculated
+        separately by the inherited TargetList initialization sequence.
 
         Raises:
             ValueError:
@@ -638,6 +640,14 @@ class LIFETargetList(TargetList):
         if not np.isfinite(cutoff_days) or cutoff_days <= 0:
             raise ValueError("intCutoff must be finite and positive.")
 
+        if not callable(
+            getattr(self.Completeness, "get_ppop_detection_statistics", None)
+        ):
+            raise NotImplementedError(
+                "LIFE cutoff completeness requires physical population "
+                "detection statistics."
+            )
+
         self._outspec["int_dMag"] = float(self.int_dMag[0])
         self._outspec["int_WA"] = float(wa_arcsec)
 
@@ -675,6 +685,16 @@ class LIFETargetList(TargetList):
             mode,
         )
 
+        self.intCutoff_comp = self.Completeness.comp_per_intTime(
+            OS.intCutoff,
+            self,
+            sInds,
+            None,
+            None,
+            self.int_WA,
+            mode,
+        )
+
         for name in (
             "int_dMag",
             "int_WA",
@@ -682,6 +702,7 @@ class LIFETargetList(TargetList):
             "saturation_comp",
             "int_tmin",
             "intCutoff_dMag",
+            "intCutoff_comp",
         ):
             if name not in self.catalog_atts:
                 self.catalog_atts.append(name)

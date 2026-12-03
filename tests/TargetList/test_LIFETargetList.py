@@ -20,6 +20,7 @@ from astropy.modeling.physical_models import BlackBody
 from unittest.mock import patch
 
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
+from EXOSIMS.Completeness.LIFECompleteness import LIFECompleteness
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
@@ -245,7 +246,46 @@ class TestLIFETargetList(unittest.TestCase):
         tl.scaleWAdMag = False
         tl.OpticalSystem.intCutoff = times[0] / 2
 
-        tl.calc_saturation_and_intCutoff_vals()
+        # Reject completeness modules without LIFE population statistics.
+        tl.Completeness = SimpleNamespace()
+
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "physical population detection statistics",
+        ):
+            tl.calc_saturation_and_intCutoff_vals()
+
+        tl.Completeness = object.__new__(LIFECompleteness)
+
+        expected_completeness = np.array([0.25, 0.5, 0.75])
+
+        with patch.object(
+            tl.Completeness,
+            "get_ppop_detection_statistics",
+            return_value={
+                "probability_at_least_one": expected_completeness,
+                "expected_detections": np.array([0.5, 1.0, 1.5]),
+            },
+        ) as statistics:
+            tl.calc_saturation_and_intCutoff_vals()
+
+        statistics.assert_called_once()
+
+        cutoff, target_list, indices, observing_mode = statistics.call_args.args
+
+        self.assertEqual(cutoff, tl.OpticalSystem.intCutoff)
+        self.assertIs(target_list, tl)
+        self.assertIs(observing_mode, mode)
+
+        np.testing.assert_array_equal(
+            indices,
+            np.arange(tl.nStars),
+        )
+
+        np.testing.assert_array_equal(
+            tl.intCutoff_comp,
+            expected_completeness,
+        )
 
         np.testing.assert_array_equal(
             tl.int_dMag,
@@ -295,7 +335,11 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertTrue(np.isnan(tl.saturation_dMag).all())
         self.assertTrue(np.isnan(tl.saturation_comp).all())
 
-        self.assertFalse(hasattr(tl, "intCutoff_comp"))
+        self.assertEqual(tl.intCutoff_comp.shape, (tl.nStars,))
+        self.assertTrue(np.all(np.isfinite(tl.intCutoff_comp)))
+        self.assertTrue(np.all(tl.intCutoff_comp >= 0))
+        self.assertTrue(np.all(tl.intCutoff_comp <= 1))
+
         self.assertFalse(hasattr(tl, "int_comp"))
 
         for name in (
@@ -305,6 +349,7 @@ class TestLIFETargetList(unittest.TestCase):
             "saturation_comp",
             "int_tmin",
             "intCutoff_dMag",
+            "intCutoff_comp",
         ):
             self.assertIn(name, tl.catalog_atts)
 
