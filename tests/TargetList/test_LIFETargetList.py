@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -714,11 +715,44 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertEqual(filters["distance_filter"]["params"]["max_distance"], 20)
 
     def test_life_rejects_legacy_detection_filters(self):
-        """Reject unimplemented detection filters rather than silently using them."""
-        for name in ("outside_IWA_filter", "completeness_filter"):
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(NotImplementedError, name):
-                    LIFETargetList(optional_filters={name: {"enabled": True}})
+        """Reject the unsupported reflected-light outside-IWA filter."""
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "outside_IWA_filter",
+        ):
+            LIFETargetList(
+                optional_filters={
+                    "outside_IWA_filter": {"enabled": True},
+                }
+            )
+
+    def test_life_allows_completeness_filter(self):
+        """Permit explicit population-based completeness filtering."""
+        with patch.object(TargetList, "__init__", return_value=None) as parent:
+            LIFETargetList(
+                optional_filters={
+                    "completeness_filter": {"enabled": True},
+                }
+            )
+
+        filters = parent.call_args.kwargs["optional_filters"]
+
+        self.assertTrue(filters["completeness_filter"]["enabled"])
+        self.assertFalse(filters["outside_IWA_filter"]["enabled"])
+
+    def test_catalog_only_rejects_completeness_filter(self):
+        """Require physical detection calculations for completeness filtering."""
+        with self.assertRaisesRegex(
+            ValueError,
+            "catalog_only does not support active filters",
+        ):
+            LIFETargetList(
+                catalog_only=True,
+                filterBinaries=False,
+                optional_filters={
+                    "completeness_filter": {"enabled": True},
+                },
+            )
 
     @unittest.skipUnless(
         (
@@ -1023,7 +1057,7 @@ class TestLIFETargetList(unittest.TestCase):
         )
 
         # Execute the complete inherited EXOSIMS constructor.
-        tl = LIFETargetList(**specs)
+        tl = LIFETargetList(**deepcopy(specs))
 
         self.assertEqual(tl.nStars, 2)
         self.assertEqual(tl._outspec["nStars"], 2)
@@ -1155,14 +1189,33 @@ class TestLIFETargetList(unittest.TestCase):
             tl.nStars,
         )
 
-        # Verify inherited completeness filtering before exposing it
-        # as an enabled constructor option.
+        # Verify that system orbital angles participate in target filtering.
+        self.assertIn("systemInclination", tl.catalog_atts)
+        self.assertIn("systemOmega", tl.catalog_atts)
+
+        self.assertEqual(tl.systemInclination.shape, (2,))
+        self.assertEqual(tl.systemOmega.shape, (2,))
+
+        # Distinct synthetic values make incorrect indexing observable.
+        tl.systemInclination = np.array([10.0, 30.0]) * u.deg
+        tl.systemOmega = np.array([17.0, 83.0]) * u.deg
+
         expected_nominal = tl.int_comp[1]
         expected_cutoff = tl.intCutoff_comp[1]
 
         tl.completeness_filter()
 
         self.assertEqual(tl.nStars, 1)
+
+        np.testing.assert_array_equal(
+            tl.systemInclination.to_value(u.deg),
+            [30.0],
+        )
+
+        np.testing.assert_array_equal(
+            tl.systemOmega.to_value(u.deg),
+            [83.0],
+        )
 
         np.testing.assert_array_equal(
             tl.Name,
@@ -1208,6 +1261,43 @@ class TestLIFETargetList(unittest.TestCase):
             len(comp._ppop_detection_cache),
             2,
         )
+
+        # Repeat full initialization with completeness filtering enabled.
+        filtered_specs = deepcopy(specs)
+
+        filtered_specs["optional_filters"] = {
+            "completeness_filter": {"enabled": True},
+        }
+
+        filtered = LIFETargetList(**filtered_specs)
+
+        self.assertEqual(filtered.nStars, 1)
+        self.assertEqual(filtered._outspec["nStars"], 1)
+
+        np.testing.assert_array_equal(
+            filtered.Name,
+            ["STAR_A"],
+        )
+
+        np.testing.assert_allclose(
+            filtered.int_comp,
+            [expected_nominal],
+        )
+
+        np.testing.assert_allclose(
+            filtered.intCutoff_comp,
+            [expected_cutoff],
+        )
+
+        self.assertEqual(filtered.systemInclination.shape, (1,))
+        self.assertEqual(filtered.systemOmega.shape, (1,))
+
+        self.assertEqual(
+            filtered.Completeness.updates.shape[0],
+            1,
+        )
+
+        self.assertTrue(filtered.optional_filters["completeness_filter"]["enabled"])
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",

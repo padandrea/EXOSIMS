@@ -34,10 +34,11 @@ class LIFETargetList(TargetList):
         *args (tuple):
             Positional arguments passed to the inherited constructor.
         optional_filters (dict or None):
-            Filter options; legacy detection-based filters are disabled.
+            Filter options. Population completeness filtering is optional;
+            the legacy outside-IWA filter is disabled.
         catalog_only (bool):
-            Stop after physical stellar initialization for the incomplete LIFE
-            interface.
+            Stop after physical stellar initialization without calculating
+            detection limits or population completeness.
         life_reference_observation (dict or None):
             Explicit reference observing conditions for sensitivity
             calculations. None leaves the reference provider unconfigured.
@@ -74,10 +75,11 @@ class LIFETargetList(TargetList):
             *args (tuple):
                 Positional arguments passed to the inherited constructor.
             optional_filters (dict or None):
-                Filter options; legacy detection-based filters are disabled.
+                Filter options. Population completeness filtering is optional;
+                the legacy outside-IWA filter is disabled.
             catalog_only (bool):
-                Stop after physical stellar initialization for the incomplete LIFE
-                interface.
+                Stop after physical stellar initialization without calculating
+                detection limits or population completeness.
             life_reference_observation (dict or None):
                 Explicit reference observing conditions for sensitivity
                 calculations. None leaves the reference provider unconfigured.
@@ -95,12 +97,13 @@ class LIFETargetList(TargetList):
 
         filters = {} if optional_filters is None else dict(optional_filters)
 
-        for name in ("outside_IWA_filter", "completeness_filter"):
-            if filters.get(name, {}).get("enabled", False):
-                raise NotImplementedError(
-                    f"{name} requires a LIFE-specific implementation."
-                )
-            filters[name] = {"enabled": False}
+        if filters.get("outside_IWA_filter", {}).get("enabled", False):
+            raise NotImplementedError(
+                "outside_IWA_filter requires a LIFE-specific implementation."
+            )
+
+        filters["outside_IWA_filter"] = {"enabled": False}
+        filters.setdefault("completeness_filter", {"enabled": False})
 
         if catalog_only:
             if specs.get("filterBinaries", True):
@@ -282,6 +285,29 @@ class LIFETargetList(TargetList):
         for name in ("MsEst", "MsTrue"):
             if name not in self.catalog_atts:
                 self.catalog_atts.append(name)
+
+    def gen_Omegas(self, Orange):
+        """Generate and register system ascending-node longitudes.
+
+        Args:
+            Orange (astropy.units.Quantity):
+                Lower and upper limits of the ascending-node longitude.
+
+        Returns:
+            astropy.units.Quantity:
+                System ascending-node longitudes in degrees, shape
+                (n_stars,).
+
+        Notes:
+            Preserve the inherited generation algorithm while registering
+            systemOmega for subsequent TargetList filtering.
+        """
+        omegas = super().gen_Omegas(Orange)
+
+        if "systemOmega" not in self.catalog_atts:
+            self.catalog_atts.append("systemOmega")
+
+        return omegas
 
     def genStarCatalogHex(self):
         """Separate LIFE blackbody caches from legacy optical-template caches.
