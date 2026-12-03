@@ -260,6 +260,161 @@ class LIFESurveySimulation(SurveySimulation):
             evaluate_observation=evaluate_observation,
         )
 
+    def get_life_temporal_detection_metrics(
+        self,
+        sInd: int,
+        intTime: u.Quantity,
+        mode: dict,
+        *,
+        exposure_start: u.Quantity,
+        rotation_angles: u.Quantity,
+        sky_positions: u.Quantity | None,
+        pixel_solid_angles: u.Quantity | None,
+        detector_pixels_per_output: float | np.ndarray,
+        rotation_fractions: np.ndarray | None = None,
+    ) -> dict:
+        """Integrate LIFE detection sensitivity over temporal intervals.
+
+        Args:
+            sInd (int):
+                Index of the observed target star.
+            intTime (astropy.units.Quantity):
+                Positive total science exposure duration.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+            exposure_start (astropy.units.Quantity):
+                Science exposure start relative to mission start.
+                Settling and observation overheads must already be included.
+            rotation_angles (astropy.units.Quantity):
+                Projected array rotation angles.
+            sky_positions (astropy.units.Quantity or None):
+                Angular integration grid, shape (n_sky, 2).
+            pixel_solid_angles (astropy.units.Quantity or None):
+                Integration pixel solid angles in sr.
+            detector_pixels_per_output (float or numpy.ndarray):
+                Effective detector pixels per channel and output.
+            rotation_fractions (numpy.ndarray or None):
+                Exposure fractions assigned to array rotations.
+
+        Returns:
+            dict:
+                Planet indices, combined per-planet SNR, interval SNRs,
+                normalized midpoint times, and local-zodi coordinates.
+
+        Notes:
+            Updates the observed planetary system and its propagation time.
+            Does not allocate mission time or update detection bookkeeping.
+
+            Independent photon-noise-limited intervals are combined in
+            quadrature using their individual matched-filter SNRs.
+        """
+        TL = self.TargetList
+        SU = self.SimulatedUniverse
+        TK = self.TimeKeeping
+        ZL = self.ZodiacalLight
+        Obs = self.Observatory
+        OS = self.OpticalSystem
+
+        if (
+            not isinstance(sInd, (int, np.integer))
+            or isinstance(sInd, (bool, np.bool_))
+            or sInd < 0
+            or sInd >= TL.nStars
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        if not isinstance(intTime, u.Quantity):
+            raise TypeError("intTime must have time units.")
+
+        if not isinstance(exposure_start, u.Quantity):
+            raise TypeError("exposure_start must have time units.")
+
+        duration = intTime.to_value(u.day)
+        start = exposure_start.to_value(u.day)
+
+        if np.ndim(duration) != 0 or not np.isfinite(duration) or duration <= 0:
+            raise ValueError("intTime must be finite and positive.")
+
+        if np.ndim(start) != 0 or not np.isfinite(start) or start < 0:
+            raise ValueError("exposure_start must be finite and nonnegative.")
+
+        if self.ntFlux < 1:
+            raise ValueError("ntFlux must be positive.")
+
+        if exposure_start + intTime > TK.missionLife:
+            raise ValueError("Exposure exceeds mission lifetime.")
+
+        if mode.get("LIFE_local_zodi_model", "mennesson") == "jwst":
+            raise ValueError(
+                "The static JWST local-zodi model does not support "
+                "time-dependent observations."
+            )
+
+        pInds = np.flatnonzero(SU.plan2star == sInd)
+
+        if pInds.size == 0:
+            raise ValueError("Selected target contains no planets.")
+
+        wavelengths, bin_widths = OS.get_spectral_bins_from_mode(mode)
+
+        dt = intTime.to(u.day) / self.ntFlux
+
+        midpoint_times = exposure_start.to(u.day) + (np.arange(self.ntFlux) + 0.5) * dt
+
+        if midpoint_times[0] < self.propagTimes[sInd]:
+            raise ValueError("Exposure would require backward orbital propagation.")
+
+        interval_snr = np.zeros((self.ntFlux, pInds.size))
+
+        longitudes = np.zeros(self.ntFlux) * u.deg
+        latitudes = np.zeros(self.ntFlux) * u.deg
+
+        for k, midpoint in enumerate(midpoint_times):
+            absolute_time = TK.missionStart + midpoint
+
+            longitude, latitude = ZL.get_life_local_zodi_coordinates(
+                Obs,
+                TL,
+                sInd,
+                absolute_time,
+            )
+
+            SU.propag_system(
+                sInd,
+                midpoint - self.propagTimes[sInd],
+            )
+
+            self.propagTimes[sInd] = midpoint
+
+            result = self.get_life_target_detection_metrics(
+                sInd=sInd,
+                wavelengths=wavelengths,
+                bin_widths=bin_widths,
+                sky_positions=sky_positions,
+                pixel_solid_angles=pixel_solid_angles,
+                rotation_angles=rotation_angles,
+                mode=mode,
+                local_zodi_longitude=longitude,
+                local_zodi_latitude=latitude,
+                integration_time=dt,
+                detector_pixels_per_output=detector_pixels_per_output,
+                rotation_fractions=rotation_fractions,
+            )
+
+            interval_snr[k] = result["snr"]
+
+            longitudes[k] = longitude
+            latitudes[k] = latitude
+
+        return {
+            "planet_indices": pInds,
+            "snr": np.sqrt(np.sum(interval_snr**2, axis=0)),
+            "interval_snr": interval_snr,
+            "midpoint_times": midpoint_times,
+            "local_zodi_longitudes": longitudes,
+            "local_zodi_latitudes": latitudes,
+        }
+
     def get_life_target_detection_metrics(
         self,
         *,
