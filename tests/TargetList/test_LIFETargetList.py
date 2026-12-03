@@ -30,6 +30,9 @@ from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
     LIFEPlanetPhysicalModel,
 )
 from EXOSIMS.Prototypes.TargetList import TargetList
+from EXOSIMS.SimulatedUniverse.LIFESimulatedUniverse import (
+    LIFESimulatedUniverse,
+)
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
 
@@ -869,8 +872,8 @@ class TestLIFETargetList(unittest.TestCase):
             11.25,
         )
 
-    def test_full_life_target_list_initialization(self):
-        """Initialize a complete physical LIFE TargetList with separate populations."""
+    def make_full_life_target_list_specs(self):
+        """Construct physical LIFE integration-test catalogs and configuration."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
 
@@ -948,6 +951,8 @@ class TestLIFETargetList(unittest.TestCase):
             mission_path,
             [
                 planet(0, 1, "STAR_B", 3.0),
+                planet(0, 2, "STAR_C", 2.0),
+                planet(0, 0, "STAR_A", 1.0),
             ],
         )
 
@@ -1014,6 +1019,7 @@ class TestLIFETargetList(unittest.TestCase):
         specs.update(
             catalogpath=str(catalogpath),
             ppop_catalog=str(mission_path),
+            ppop_universe_id=0,
             ppop_total_universes=1,
             ppop_nstars=3,
             ppop_star_names=generating_names,
@@ -1055,6 +1061,15 @@ class TestLIFETargetList(unittest.TestCase):
             cachedir=temp.name,
             verbose=False,
         )
+
+        return specs
+
+    def test_full_life_target_list_initialization(self):
+        """Initialize a complete physical LIFE TargetList with separate populations."""
+        specs = self.make_full_life_target_list_specs()
+
+        planning_path = Path(specs["completeness_specs"]["ppop_catalog"])
+        mission_path = Path(specs["ppop_catalog"])
 
         # Execute the complete inherited EXOSIMS constructor.
         tl = LIFETargetList(**deepcopy(specs))
@@ -1298,6 +1313,262 @@ class TestLIFETargetList(unittest.TestCase):
         )
 
         self.assertTrue(filtered.optional_filters["completeness_filter"]["enabled"])
+
+    def test_full_life_simulated_universe_initialization(self):
+        """Initialize and propagate a fixed mission population through LIFE modules."""
+        specs = self.make_full_life_target_list_specs()
+
+        # Initialize the complete mission universe without completeness filtering.
+        su = LIFESimulatedUniverse(**deepcopy(specs))
+
+        tl = su.TargetList
+
+        self.assertIsInstance(tl, LIFETargetList)
+        self.assertIsInstance(su.OpticalSystem, LIFEOpticalSystem)
+        self.assertIsInstance(su.Completeness, LIFECompleteness)
+        self.assertIsInstance(
+            su.PlanetPhysicalModel,
+            LIFEPlanetPhysicalModel,
+        )
+
+        self.assertFalse(tl._catalog_only)
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 2)
+
+        np.testing.assert_array_equal(
+            tl.Name,
+            ["STAR_B", "STAR_A"],
+        )
+
+        # The constructor must inherit the existing TargetList modules.
+        for name in (
+            "StarCatalog",
+            "PlanetPopulation",
+            "PlanetPhysicalModel",
+            "OpticalSystem",
+            "ZodiacalLight",
+            "Completeness",
+            "PostProcessing",
+            "BackgroundSources",
+        ):
+            with self.subTest(module=name):
+                self.assertIs(
+                    getattr(su, name),
+                    getattr(tl, name),
+                )
+
+        self.assertIsNot(
+            su.PlanetPopulation,
+            su.Completeness.PlanetPopulation,
+        )
+
+        self.assertIsNot(
+            su.PlanetPhysicalModel,
+            su.Completeness.PlanetPhysicalModel,
+        )
+
+        # STAR_C was removed by cherry-picking.
+        # STAR_B and STAR_A retain their original mission planets.
+        np.testing.assert_array_equal(
+            su.plan2star,
+            [0, 1],
+        )
+
+        np.testing.assert_array_equal(
+            su.ppop_nstar,
+            [1, 0],
+        )
+
+        np.testing.assert_array_equal(
+            su.ppop_star_name,
+            ["STAR_B", "STAR_A"],
+        )
+
+        np.testing.assert_allclose(
+            su.Rp.to_value(u.earthRad),
+            [3.0, 1.0],
+        )
+
+        np.testing.assert_allclose(
+            su.Mp.to_value(u.earthMass),
+            [27.0, 1.0],
+        )
+
+        np.testing.assert_allclose(
+            su.Tp.to_value(u.K),
+            [288.0, 288.0],
+        )
+
+        np.testing.assert_allclose(
+            su.nEZ,
+            [1.0, 1.0],
+        )
+
+        # Completeness must remain independent of the selected mission planets.
+        np.testing.assert_allclose(
+            tl.intCutoff_comp,
+            [0.0, 2 / 3],
+        )
+
+        self.assertEqual(tl.int_comp[0], 0.0)
+
+        # Verify initial orbital state and projected positions.
+        np.testing.assert_allclose(
+            su.r.to_value(u.AU),
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            atol=1e-10,
+        )
+
+        np.testing.assert_allclose(
+            su.planet_sky_positions.to_value(u.arcsec),
+            [[0.1, 0.0], [0.1, 0.0]],
+            atol=1e-6,
+        )
+
+        self.assertEqual(su.v.shape, (2, 3))
+        self.assertTrue(np.all(np.isfinite(su.v.value)))
+        self.assertTrue(np.all(np.isnan(su.dMag)))
+
+        # Check all registered per-planet attributes.
+        # The inherited Min option is scalar or None, not a planet array.
+        for name in su.planet_atts:
+            if name == "Min":
+                continue
+
+            with self.subTest(attribute=name):
+                self.assertEqual(
+                    getattr(su, name).shape[0],
+                    su.nPlans,
+                )
+
+        # Thermal spectra must come from actual mission planets.
+        wavelengths = np.array([5.0, 10.0, 15.0, 18.5]) * u.um
+
+        spectra = su.get_planet_spectra(wavelengths)
+
+        flux_unit = u.photon / (u.s * u.m**2 * u.um)
+
+        self.assertEqual(spectra.shape, (2, 4))
+        self.assertEqual(spectra.unit, flux_unit)
+
+        np.testing.assert_allclose(
+            spectra[1].to_value(flux_unit),
+            [0.05896116, 0.54828055, 0.58982084, 0.49479423],
+            rtol=1e-6,
+            atol=0,
+        )
+
+        # Equal temperature and distance imply flux proportional to radius squared.
+        np.testing.assert_allclose(
+            (spectra[0] / spectra[1]).decompose().value,
+            np.full(4, 9.0),
+            rtol=1e-12,
+        )
+
+        # Propagating STAR_A must not change the orbit of STAR_B.
+        original_position = su.r[0].copy()
+        original_velocity = su.v[0].copy()
+        original_completeness = tl.intCutoff_comp.copy()
+
+        mu = su.mu_AU3_div_day2[1] * u.AU**3 / u.day**2
+
+        period = (2 * np.pi * np.sqrt(su.a[1] ** 3 / mu)).to(u.day)
+
+        su.propag_system(1, period / 4)
+
+        np.testing.assert_allclose(
+            su.r[1].to_value(u.AU),
+            [0.0, 1.0, 0.0],
+            atol=2e-3,
+        )
+
+        np.testing.assert_array_equal(
+            su.r[0].to_value(u.AU),
+            original_position.to_value(u.AU),
+        )
+
+        np.testing.assert_array_equal(
+            su.v[0].to_value(su.AU_div_day),
+            original_velocity.to_value(su.AU_div_day),
+        )
+
+        np.testing.assert_array_equal(
+            tl.intCutoff_comp,
+            original_completeness,
+        )
+
+        # Initialize the same mission realization with completeness filtering.
+        filtered_specs = deepcopy(specs)
+
+        filtered_specs["optional_filters"] = {
+            "completeness_filter": {"enabled": True},
+        }
+
+        filtered = LIFESimulatedUniverse(**filtered_specs)
+
+        self.assertEqual(filtered.TargetList.nStars, 1)
+        self.assertEqual(filtered.nPlans, 1)
+
+        np.testing.assert_array_equal(
+            filtered.TargetList.Name,
+            ["STAR_A"],
+        )
+
+        np.testing.assert_array_equal(
+            filtered.plan2star,
+            [0],
+        )
+
+        np.testing.assert_array_equal(
+            filtered.sInds,
+            [0],
+        )
+
+        np.testing.assert_array_equal(
+            filtered.ppop_nstar,
+            [0],
+        )
+
+        np.testing.assert_array_equal(
+            filtered.ppop_star_name,
+            ["STAR_A"],
+        )
+
+        np.testing.assert_allclose(
+            filtered.Rp.to_value(u.earthRad),
+            [1.0],
+        )
+
+        np.testing.assert_allclose(
+            filtered.TargetList.intCutoff_comp,
+            [2 / 3],
+        )
+
+        filtered_spectra = filtered.get_planet_spectra(wavelengths)
+
+        np.testing.assert_allclose(
+            filtered_spectra.to_value(flux_unit),
+            spectra[1:2].to_value(flux_unit),
+            rtol=1e-12,
+        )
+
+        # Propagation must also work with the remapped target index.
+        filtered.propag_system(0, period / 4)
+
+        np.testing.assert_allclose(
+            filtered.r[0].to_value(u.AU),
+            [0.0, 1.0, 0.0],
+            atol=2e-3,
+        )
+
+        np.testing.assert_allclose(
+            filtered.planet_sky_positions.to_value(u.arcsec),
+            [[0.0, 0.1]],
+            atol=2e-4,
+        )
+
+        self.assertEqual(filtered.nPlans, 1)
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
