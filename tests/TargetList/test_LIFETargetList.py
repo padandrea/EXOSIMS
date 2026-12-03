@@ -1993,6 +1993,128 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
 
+    def test_full_life_mission_detection_metrics(self):
+        """Evaluate physical detection metrics from an initialized mission."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+            nopar=True,
+            checkInputs=True,
+        )
+
+        mission = MissionSim(**deepcopy(specs))
+
+        survey = mission.SurveySimulation
+        su = mission.SimulatedUniverse
+        tl = mission.TargetList
+        osys = mission.OpticalSystem
+        tk = mission.TimeKeeping
+
+        mode = tl.filter_mode
+
+        wavelengths, bin_widths = osys.get_spectral_bins_from_mode(mode)
+
+        # Use the explicitly configured reference observing geometry.
+        rotation_angles = (
+            np.asarray(specs["life_reference_observation"]["rotation_angles_deg"])
+            * u.deg
+        )
+
+        initial_positions = su.r.copy()
+        initial_time = tk.currentTimeNorm.copy()
+
+        for sInd in range(tl.nStars):
+            with self.subTest(target=tl.Name[sInd]):
+                context = tl.life_reference_context(
+                    tl,
+                    sInd,
+                    None,
+                    None,
+                    mode,
+                    tk,
+                )
+
+                inputs = {
+                    "sInd": sInd,
+                    "wavelengths": wavelengths,
+                    "bin_widths": bin_widths,
+                    "sky_positions": context["sky_positions"],
+                    "pixel_solid_angles": context["pixel_solid_angles"],
+                    "rotation_angles": rotation_angles,
+                    "mode": mode,
+                    "local_zodi_longitude": context["local_zodi_longitude"],
+                    "local_zodi_latitude": context["local_zodi_latitude"],
+                    "detector_pixels_per_output": context["detector_pixels_per_output"],
+                    "rotation_fractions": context["rotation_fractions"],
+                }
+
+                short = survey.get_life_target_detection_metrics(
+                    **inputs,
+                    integration_time=1.0 * u.hour,
+                )
+
+                long = survey.get_life_target_detection_metrics(
+                    **inputs,
+                    integration_time=4.0 * u.hour,
+                )
+
+                expected_indices = np.flatnonzero(su.plan2star == sInd)
+
+                np.testing.assert_array_equal(
+                    short["planet_indices"],
+                    expected_indices,
+                )
+
+                self.assertEqual(
+                    short["snr"].shape,
+                    (len(expected_indices),),
+                )
+
+                self.assertTrue(np.all(np.isfinite(short["snr"])))
+
+                self.assertTrue(np.all(short["snr"] > 0))
+
+                # Photon-noise-limited SNR scales with sqrt(time).
+                np.testing.assert_allclose(
+                    long["snr"],
+                    2.0 * short["snr"],
+                    rtol=1e-12,
+                    atol=0,
+                )
+
+                required_time = short["required_integration_time"]
+
+                self.assertTrue(np.all(np.isfinite(required_time.value)))
+
+                self.assertTrue(np.all(required_time > 0.0 * u.s))
+
+                # Required integration time must recover the SNR threshold.
+                threshold_snr = short["snr"] * np.sqrt(required_time.to_value(u.hour))
+
+                np.testing.assert_allclose(
+                    threshold_snr,
+                    mode["SNR"],
+                    rtol=1e-12,
+                    atol=0,
+                )
+
+        # Evaluating sensitivity alone must not advance mission state.
+        self.assertEqual(tk.currentTimeNorm, initial_time)
+        self.assertEqual(survey.DRM, [])
+
+        np.testing.assert_array_equal(
+            su.r.to_value(u.AU),
+            initial_positions.to_value(u.AU),
+        )
+
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
         "Requires cached LTC4 catalog",
