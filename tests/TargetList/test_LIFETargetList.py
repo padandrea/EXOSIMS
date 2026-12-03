@@ -238,6 +238,76 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertTrue(np.all(times.value > 0))
         self.assertGreater(times[1], times[0])
 
+        tl.filter_mode = mode
+        tl.int_dMag = np.array([20.0])
+        tl.int_WA = np.array([100.0]) * u.mas
+        tl.skipSaturationCalcs = True
+        tl.scaleWAdMag = False
+        tl.OpticalSystem.intCutoff = times[0] / 2
+
+        tl.calc_saturation_and_intCutoff_vals()
+
+        np.testing.assert_array_equal(
+            tl.int_dMag,
+            np.full(tl.nStars, 20.0),
+        )
+
+        np.testing.assert_allclose(
+            tl.int_WA.to_value(u.mas),
+            np.full(tl.nStars, 100.0),
+        )
+
+        self.assertEqual(tl.int_tmin.shape, (tl.nStars,))
+        self.assertEqual(tl.intCutoff_dMag.shape, (tl.nStars,))
+
+        np.testing.assert_allclose(
+            tl.int_tmin[0].to_value(u.s),
+            times[1].to_value(u.s),
+            rtol=1e-10,
+        )
+
+        self.assertGreater(
+            tl.int_tmin[0],
+            tl.OpticalSystem.intCutoff,
+        )
+
+        self.assertLess(tl.intCutoff_dMag[0], tl.int_dMag[0])
+
+        cutoff_times = tl.OpticalSystem.calc_intTime(
+            tl,
+            np.arange(tl.nStars),
+            None,
+            None,
+            tl.intCutoff_dMag,
+            tl.int_WA,
+            mode,
+        )
+
+        np.testing.assert_allclose(
+            cutoff_times.to_value(u.s),
+            np.full(
+                tl.nStars,
+                tl.OpticalSystem.intCutoff.to_value(u.s),
+            ),
+            rtol=1e-10,
+        )
+
+        self.assertTrue(np.isnan(tl.saturation_dMag).all())
+        self.assertTrue(np.isnan(tl.saturation_comp).all())
+
+        self.assertFalse(hasattr(tl, "intCutoff_comp"))
+        self.assertFalse(hasattr(tl, "int_comp"))
+
+        for name in (
+            "int_dMag",
+            "int_WA",
+            "saturation_dMag",
+            "saturation_comp",
+            "int_tmin",
+            "intCutoff_dMag",
+        ):
+            self.assertIn(name, tl.catalog_atts)
+
         incomplete_specs = dict(specs)
         del incomplete_specs["nulling_baseline"]
 
@@ -457,13 +527,60 @@ class TestLIFETargetList(unittest.TestCase):
 
         self.assertTrue(np.all(tl.JEZ0["life-full"] > tl.JEZ0["life-narrow"]))
 
-    def test_legacy_detection_limits_are_blocked(self):
-        """Prevent inherited reflected-light detection-limit calculations."""
+    def test_reference_detection_limits_require_context(self):
+        """Reject detection calculations without physical reference conditions."""
         tl = self.make_list()
+        tl.OpticalSystem = object.__new__(LIFEOpticalSystem)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "life_reference_observation",
+        ):
+            tl.calc_saturation_and_intCutoff_vals()
+
+    def test_reference_detection_limits_require_explicit_inputs(self):
+        """Reject missing or nonscalar reference sensitivity inputs."""
+        for specs, message in (
+            ({"int_WA": 0.1}, "explicit int_dMag"),
+            ({"int_dMag": 20.0}, "explicit int_WA"),
+            (
+                {"int_dMag": [15.0, 20.0], "int_WA": 0.1},
+                "int_dMag must be a scalar",
+            ),
+            (
+                {"int_dMag": 20.0, "int_WA": [0.1, 0.2]},
+                "int_WA must be a scalar",
+            ),
+        ):
+            with self.subTest(specs=specs):
+                with self.assertRaisesRegex(ValueError, message):
+                    LIFETargetList(
+                        life_reference_observation={},
+                        **specs,
+                    )
+
+    def test_reference_detection_limits_reject_legacy_options(self):
+        """Reject unsupported saturation and reflected-light scaling."""
+        tl = self.make_list()
+        tl.OpticalSystem = object.__new__(LIFEOpticalSystem)
+        tl.life_reference_context = lambda *args: {}
+        tl.OpticalSystem.life_rate_provider = lambda *args: None
+
+        tl.skipSaturationCalcs = False
+        tl.scaleWAdMag = False
 
         with self.assertRaisesRegex(
             NotImplementedError,
-            "LIFE-specific detection limits",
+            "skipSaturationCalcs=True",
+        ):
+            tl.calc_saturation_and_intCutoff_vals()
+
+        tl.skipSaturationCalcs = True
+        tl.scaleWAdMag = True
+
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "scaleWAdMag",
         ):
             tl.calc_saturation_and_intCutoff_vals()
 

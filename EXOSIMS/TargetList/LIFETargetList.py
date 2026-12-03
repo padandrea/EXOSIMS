@@ -84,6 +84,15 @@ class LIFETargetList(TargetList):
             **specs (dict):
                 Configuration passed to the inherited EXOSIMS module.
         """
+        if life_reference_observation is not None and not catalog_only:
+            for name in ("int_dMag", "int_WA"):
+                if specs.get(name) is None:
+                    raise ValueError(
+                        f"LIFE reference observations require explicit {name}."
+                    )
+                if np.size(specs[name]) != 1:
+                    raise ValueError(f"LIFE reference {name} must be a scalar.")
+
         filters = {} if optional_filters is None else dict(optional_filters)
 
         for name in ("outside_IWA_filter", "completeness_filter"):
@@ -578,14 +587,101 @@ class LIFETargetList(TargetList):
         self.JEZ0 = reference_intensities
 
     def calc_saturation_and_intCutoff_vals(self):
-        """Prevent inherited reflected-light detection-limit calculations.
+        """Calculate reference thermal detection limits for each target.
+
+        Uses the configured reference observation conditions and the LIFE
+        spectral-rate provider. Integration times describe hypothetical
+        planets rather than planets in the selected mission realization.
+
+        The photon-noise model has no finite systematic saturation limit.
+        Population-dependent completeness is calculated separately.
 
         Raises:
+            ValueError:
+                Reference observing conditions or sensitivity inputs are invalid.
             NotImplementedError:
-                The LIFE-specific implementation is not available.
+                Systematic saturation or reflected-light scaling is requested.
         """
-        raise NotImplementedError(
-            "LIFE-specific detection limits require observation-dependent "
-            "spectral signal and noise rates, not inherited reflected-light "
-            "saturation and dMag calculations."
+        OS = self.OpticalSystem
+
+        if not callable(getattr(self, "life_reference_context", None)):
+            raise ValueError(
+                "LIFE detection limits require life_reference_observation."
+            )
+
+        if not callable(getattr(OS, "life_rate_provider", None)):
+            raise ValueError("LIFE detection limits require a spectral-rate provider.")
+
+        if not self.skipSaturationCalcs:
+            raise NotImplementedError(
+                "LIFE requires skipSaturationCalcs=True in the photon-noise model."
+            )
+
+        if self.scaleWAdMag:
+            raise NotImplementedError(
+                "LIFE does not support reflected-light scaleWAdMag scaling."
+            )
+
+        if self.int_dMag.shape != (1,) or self.int_WA.shape != (1,):
+            raise ValueError("LIFE reference int_dMag and int_WA must be scalar.")
+
+        if not np.isfinite(self.int_dMag[0]):
+            raise ValueError("Reference int_dMag must be finite.")
+
+        wa_arcsec = self.int_WA.to_value(u.arcsec)[0]
+
+        if not np.isfinite(wa_arcsec) or wa_arcsec <= 0:
+            raise ValueError("Reference int_WA must be finite and positive.")
+
+        cutoff_days = OS.intCutoff.to_value(u.day)
+
+        if not np.isfinite(cutoff_days) or cutoff_days <= 0:
+            raise ValueError("intCutoff must be finite and positive.")
+
+        self._outspec["int_dMag"] = float(self.int_dMag[0])
+        self._outspec["int_WA"] = float(wa_arcsec)
+
+        self.int_dMag = np.repeat(self.int_dMag, self.nStars)
+        self.int_WA = np.repeat(self.int_WA, self.nStars)
+
+        sInds = np.arange(self.nStars)
+        mode = self.filter_mode
+
+        stellar_fluxes = self.starFlux(sInds, mode)
+
+        if np.any(~np.isfinite(stellar_fluxes.value) | (stellar_fluxes.value <= 0)):
+            raise ValueError("LIFE stellar photon fluxes must be finite and positive.")
+
+        self.saturation_dMag = np.full(self.nStars, np.nan)
+        self.saturation_comp = np.full(self.nStars, np.nan)
+
+        self.int_tmin = OS.calc_intTime(
+            self,
+            sInds,
+            None,
+            None,
+            self.int_dMag,
+            self.int_WA,
+            mode,
         )
+
+        self.intCutoff_dMag = OS.calc_dMag_per_intTime(
+            OS.intCutoff,
+            self,
+            sInds,
+            None,
+            None,
+            self.int_WA,
+            mode,
+        )
+
+        for name in (
+            "int_dMag",
+            "int_WA",
+            "saturation_dMag",
+            "saturation_comp",
+            "int_tmin",
+            "intCutoff_dMag",
+        ):
+            if name not in self.catalog_atts:
+                self.catalog_atts.append(name)
