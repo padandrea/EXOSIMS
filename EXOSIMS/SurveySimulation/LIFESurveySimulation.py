@@ -284,7 +284,8 @@ class LIFESurveySimulation(SurveySimulation):
             Physical noise is calculated from spectral photon rates.
 
             False alarms and revisit scheduling are not yet modeled.
-            Empty planetary systems are not yet supported.
+            Empty planetary systems consume observation time normally
+            and return empty per-planet detection arrays.
         """
         TL = self.TargetList
         SU = self.SimulatedUniverse
@@ -329,14 +330,9 @@ class LIFESurveySimulation(SurveySimulation):
 
         pInds = np.flatnonzero(SU.plan2star == sInd)
 
-        if pInds.size == 0:
-            raise NotImplementedError(
-                "Empty-system observation execution is not yet supported."
-            )
-
         dust_levels = np.asarray(SU.nEZ[pInds], dtype=float)
 
-        if (
+        if dust_levels.size and (
             not np.all(np.isfinite(dust_levels))
             or np.any(dust_levels < 0)
             or not np.all(dust_levels == dust_levels[0])
@@ -533,9 +529,6 @@ class LIFESurveySimulation(SurveySimulation):
 
         pInds = np.flatnonzero(SU.plan2star == sInd)
 
-        if pInds.size == 0:
-            raise ValueError("Selected target contains no planets.")
-
         wavelengths, bin_widths = OS.get_spectral_bins_from_mode(mode)
 
         dt = intTime.to(u.day) / self.ntFlux
@@ -561,31 +554,32 @@ class LIFESurveySimulation(SurveySimulation):
                 absolute_time,
             )
 
-            SU.propag_system(
-                sInd,
-                midpoint - self.propagTimes[sInd],
-            )
+            if pInds.size:
+                SU.propag_system(
+                    sInd,
+                    midpoint - self.propagTimes[sInd],
+                )
 
-            self.propagTimes[sInd] = midpoint
+                self.propagTimes[sInd] = midpoint
+
+                result = self.get_life_target_detection_metrics(
+                    sInd=sInd,
+                    wavelengths=wavelengths,
+                    bin_widths=bin_widths,
+                    sky_positions=sky_positions,
+                    pixel_solid_angles=pixel_solid_angles,
+                    rotation_angles=rotation_angles,
+                    mode=mode,
+                    local_zodi_longitude=longitude,
+                    local_zodi_latitude=latitude,
+                    integration_time=dt,
+                    detector_pixels_per_output=detector_pixels_per_output,
+                    rotation_fractions=rotation_fractions,
+                )
+
+                interval_snr[k] = result["snr"]
 
             system_params.append(SU.dump_system_params(sInd))
-
-            result = self.get_life_target_detection_metrics(
-                sInd=sInd,
-                wavelengths=wavelengths,
-                bin_widths=bin_widths,
-                sky_positions=sky_positions,
-                pixel_solid_angles=pixel_solid_angles,
-                rotation_angles=rotation_angles,
-                mode=mode,
-                local_zodi_longitude=longitude,
-                local_zodi_latitude=latitude,
-                integration_time=dt,
-                detector_pixels_per_output=detector_pixels_per_output,
-                rotation_fractions=rotation_fractions,
-            )
-
-            interval_snr[k] = result["snr"]
 
             longitudes[k] = longitude
             latitudes[k] = latitude

@@ -877,8 +877,14 @@ class TestLIFETargetList(unittest.TestCase):
             11.25,
         )
 
-    def make_full_life_target_list_specs(self):
-        """Construct physical LIFE integration-test catalogs and configuration."""
+    def make_full_life_target_list_specs(self, empty_mission_star=None):
+        """Construct physical LIFE integration-test catalogs and configuration.
+
+        Args:
+            empty_mission_star (str or None):
+                Optional star without planets in the mission realization.
+                The independent planning population remains unchanged.
+        """
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
 
@@ -952,13 +958,15 @@ class TestLIFETargetList(unittest.TestCase):
             ],
         )
 
+        mission_rows = [
+            planet(0, 1, "STAR_B", 3.0),
+            planet(0, 2, "STAR_C", 2.0),
+            planet(0, 0, "STAR_A", 1.0),
+        ]
+
         write_population(
             mission_path,
-            [
-                planet(0, 1, "STAR_B", 3.0),
-                planet(0, 2, "STAR_C", 2.0),
-                planet(0, 0, "STAR_A", 1.0),
-            ],
+            [row for row in mission_rows if row[2] != empty_mission_star],
         )
 
         generating_names = ["STAR_A", "STAR_B", "STAR_C"]
@@ -2070,6 +2078,138 @@ class TestLIFETargetList(unittest.TestCase):
 
         # Calculating geometry must not advance mission time.
         self.assertEqual(tk.currentTimeNorm, initial_time)
+        self.assertEqual(survey.DRM, [])
+
+    def test_full_life_empty_system_observation(self):
+        """Observe an empty planetary system without inventing properties."""
+        specs = self.make_full_life_target_list_specs(
+            empty_mission_star="STAR_B",
+        )
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            seed=42,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        obs = survey.Observatory
+
+        mode = tl.filter_mode
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 1)
+
+        sInd = int(np.flatnonzero(tl.Name == "STAR_B")[0])
+
+        self.assertEqual(
+            np.count_nonzero(su.plan2star == sInd),
+            0,
+        )
+
+        initial_positions = su.r.copy()
+        initial_propag_times = survey.propagTimes.copy()
+        initial_time = tk.currentTimeNorm.copy()
+        initial_obs_time = tk.exoplanetObsTime.copy()
+        initial_absolute_time = tk.currentTimeAbs.copy()
+
+        duration = 1.0 * u.day
+
+        expected_allocation = (
+            duration * mode["timeMultiplier"]
+            + obs.settlingTime
+            + mode["syst"]["ohTime"]
+        )
+
+        # An empty system must not invoke planetary photon-rate
+        # calculations.
+        with patch.object(
+            survey,
+            "get_life_target_detection_metrics",
+            side_effect=AssertionError("Unexpected planetary detection calculation."),
+        ) as metrics:
+            (
+                detected,
+                fZ,
+                JEZ,
+                system_params,
+                snr,
+                false_alarm,
+            ) = survey.observation_detection(
+                sInd,
+                duration,
+                mode,
+            )
+
+        metrics.assert_not_called()
+
+        # Mission time is consumed despite the absence of planets.
+        self.assertAlmostEqual(
+            (tk.currentTimeNorm - initial_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.exoplanetObsTime - initial_obs_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.currentTimeAbs - initial_absolute_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+            places=9,
+        )
+
+        # Empty per-planet outputs preserve their types and units.
+        self.assertEqual(detected.shape, (0,))
+        self.assertTrue(np.issubdtype(detected.dtype, np.integer))
+
+        self.assertEqual(snr.shape, (0,))
+        self.assertEqual(JEZ.shape, (0,))
+        self.assertTrue(JEZ.unit.is_equivalent(survey.JEZ_unit))
+
+        self.assertFalse(false_alarm)
+
+        # The local zodiacal foreground is still present.
+        self.assertTrue(fZ.unit.is_equivalent(survey.fZ_unit))
+        self.assertTrue(np.isfinite(fZ.value))
+        self.assertGreater(fZ.value, 0)
+
+        for key in ("d", "phi", "dMag", "WA"):
+            with self.subTest(parameter=key):
+                self.assertEqual(system_params[key].shape, (0,))
+
+        # The detection record must remain compatible with EXOSIMS.
+        for column in range(4):
+            with self.subTest(column=column):
+                self.assertEqual(
+                    survey.lastDetected[sInd, column].shape,
+                    (0,),
+                )
+
+        # No planetary systems should have been propagated.
+        np.testing.assert_array_equal(
+            su.r.to_value(u.AU),
+            initial_positions.to_value(u.AU),
+        )
+
+        np.testing.assert_array_equal(
+            survey.propagTimes.to_value(u.day),
+            initial_propag_times.to_value(u.day),
+        )
+
         self.assertEqual(survey.DRM, [])
 
     def test_full_life_observation_detection(self):
