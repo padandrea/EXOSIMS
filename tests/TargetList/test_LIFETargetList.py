@@ -1993,6 +1993,85 @@ class TestLIFETargetList(unittest.TestCase):
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
 
+    def test_full_life_mission_local_zodi_coordinates(self):
+        """Evaluate time-dependent coordinates using actual mission modules."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            seed=42,
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        obs = survey.Observatory
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        zl = survey.ZodiacalLight
+
+        initial_time = tk.currentTimeNorm.copy()
+
+        times = tk.missionStart + np.array([0.5, 5.5]) * u.day
+
+        wavelengths = np.array([6.0, 10.0, 15.0]) * u.um
+
+        longitude_changes = []
+
+        for sInd in range(tl.nStars):
+            longitudes = []
+
+            for time in times:
+                with self.subTest(target=sInd, time=time.mjd):
+                    longitude, latitude = zl.get_life_local_zodi_coordinates(
+                        obs,
+                        tl,
+                        sInd,
+                        time,
+                    )
+
+                    self.assertTrue(np.isfinite(longitude.value))
+                    self.assertTrue(np.isfinite(latitude.value))
+
+                    self.assertGreaterEqual(
+                        longitude,
+                        -180.0 * u.deg,
+                    )
+
+                    self.assertLess(longitude, 180.0 * u.deg)
+
+                    self.assertLessEqual(
+                        abs(latitude),
+                        90.0 * u.deg,
+                    )
+
+                    longitudes.append(longitude.to_value(u.deg))
+
+                    for model in ("mennesson", "darwinsim"):
+                        with self.subTest(model=model):
+                            radiance = zl.get_local_zodi_spectral_radiance(
+                                wavelengths,
+                                longitude,
+                                latitude,
+                                model=model,
+                            )
+
+                            self.assertEqual(radiance.shape, (3,))
+                            self.assertTrue(np.all(np.isfinite(radiance.value)))
+                            self.assertTrue(np.all(radiance.value > 0))
+
+            longitude_changes.append((longitudes[1] - longitudes[0] + 180) % 360 - 180)
+
+        # The relative observing geometry changes during the mission.
+        self.assertTrue(np.any(np.abs(longitude_changes) > 0.01))
+
+        # Calculating geometry must not advance mission time.
+        self.assertEqual(tk.currentTimeNorm, initial_time)
+        self.assertEqual(survey.DRM, [])
+
     def test_full_life_mission_detection_metrics(self):
         """Evaluate physical detection metrics from an initialized mission."""
         specs = self.make_full_life_target_list_specs()

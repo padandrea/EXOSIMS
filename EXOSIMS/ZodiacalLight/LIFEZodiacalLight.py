@@ -5,6 +5,7 @@ from pathlib import Path
 import astropy.units as u
 import numpy as np
 from astropy.constants import c, h, k_B
+from astropy.time import Time
 
 from EXOSIMS.ZodiacalLight.Mennesson import Mennesson
 
@@ -86,6 +87,94 @@ class LIFEZodiacalLight(Mennesson):
             self._jwst_local_zodi_table = data
 
         return self._jwst_local_zodi_table
+
+    @staticmethod
+    def get_life_local_zodi_coordinates(
+        Obs,
+        TL,
+        sInd: int,
+        currentTimeAbs: Time,
+    ) -> tuple[u.Quantity, u.Quantity]:
+        """Calculate local-zodi coordinates at a specified mission time.
+
+        Args:
+            Obs (Observatory):
+                Initialized observatory providing heliocentric positions.
+            TL (TargetList):
+                Initialized target list providing propagated stellar positions.
+            sInd (int):
+                Index of the observed target star.
+            currentTimeAbs (astropy.time.Time):
+                Single absolute observation time.
+
+        Returns:
+            tuple[astropy.units.Quantity, astropy.units.Quantity]:
+                Signed solar-relative ecliptic longitude in [-180, 180)
+                degrees and signed ecliptic latitude in [-90, 90] degrees.
+
+        Notes:
+            Uses the same heliocentric position interfaces as Stark.fZ.
+            Coordinates remain signed; individual radiance models apply
+            their own symmetry conventions.
+        """
+        if (
+            not isinstance(sInd, (int, np.integer))
+            or isinstance(sInd, (bool, np.bool_))
+            or sInd < 0
+            or sInd >= TL.nStars
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        if not isinstance(currentTimeAbs, Time):
+            raise TypeError("currentTimeAbs must be an Astropy Time.")
+
+        if currentTimeAbs.size != 1 or not np.all(np.isfinite(currentTimeAbs.mjd)):
+            raise ValueError("Specify one finite observation time.")
+
+        time = currentTimeAbs.reshape(1)
+
+        r_obs = Obs.orbit(time, eclip=True).to_value(u.AU)
+
+        r_star = TL.starprop(
+            np.array([sInd], dtype=int),
+            time,
+            eclip=True,
+        ).to_value(u.AU)
+
+        if (
+            r_obs.shape != (1, 3)
+            or r_star.shape != (1, 3)
+            or not np.all(np.isfinite(r_obs))
+            or not np.all(np.isfinite(r_star))
+        ):
+            raise ValueError("Expected finite heliocentric position vectors.")
+
+        r_obs = r_obs[0]
+        r_los = r_star[0] - r_obs
+
+        if np.hypot(r_obs[0], r_obs[1]) == 0:
+            raise ValueError("Solar-relative longitude is undefined.")
+
+        if np.linalg.norm(r_los) == 0:
+            raise ValueError("Target line of sight is undefined.")
+
+        sun_longitude = np.arctan2(-r_obs[1], -r_obs[0])
+
+        target_longitude = np.arctan2(r_los[1], r_los[0])
+
+        relative_longitude = (target_longitude - sun_longitude + np.pi) % (
+            2.0 * np.pi
+        ) - np.pi
+
+        latitude = np.arctan2(
+            r_los[2],
+            np.hypot(r_los[0], r_los[1]),
+        )
+
+        return (
+            (relative_longitude * u.rad).to(u.deg),
+            (latitude * u.rad).to(u.deg),
+        )
 
     def get_local_zodi_spectral_radiance(
         self,

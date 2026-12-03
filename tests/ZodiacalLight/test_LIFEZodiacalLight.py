@@ -1,10 +1,12 @@
 """Tests for the LIFE zodiacal-light source model."""
 
 import unittest
+from types import SimpleNamespace
 
 import astropy.units as u
 import numpy as np
 from astropy.constants import c, h, k_B
+from astropy.time import Time
 
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
 from EXOSIMS.ZodiacalLight.Mennesson import Mennesson
@@ -28,6 +30,107 @@ class TestLIFEZodiacalLight(unittest.TestCase):
         self.assertIsInstance(self.zodi, Mennesson)
         self.assertTrue(callable(self.zodi.gen_systemnEZ))
         self.assertTrue(callable(self.zodi.zodi_intensity_at_location))
+
+    def test_life_local_zodi_coordinates(self):
+        """Verify signed solar-relative coordinates in all quadrants."""
+        time = Time(60634.0, format="mjd", scale="tai")
+
+        observer_position = np.array([[1.0, 0.0, 0.0]]) * u.AU
+
+        obs = SimpleNamespace(
+            orbit=lambda currentTime, eclip: observer_position,
+        )
+
+        cases = (
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (-90.0, 0.0),
+            (-180.0, 0.0),
+            (135.0, 30.0),
+            (-135.0, -30.0),
+        )
+
+        for longitude, latitude in cases:
+            with self.subTest(
+                longitude=longitude,
+                latitude=latitude,
+            ):
+                lon = np.deg2rad(longitude + 180.0)
+                lat = np.deg2rad(latitude)
+
+                direction = np.array(
+                    [
+                        np.cos(lat) * np.cos(lon),
+                        np.cos(lat) * np.sin(lon),
+                        np.sin(lat),
+                    ]
+                )
+
+                target_position = (
+                    observer_position + direction[None, :] * 10.0 * u.pc
+                ).to(u.pc)
+
+                tl = SimpleNamespace(
+                    nStars=1,
+                    starprop=lambda sInds, currentTime, eclip: (target_position),
+                )
+
+                actual_lon, actual_lat = self.zodi.get_life_local_zodi_coordinates(
+                    obs,
+                    tl,
+                    0,
+                    time,
+                )
+
+                longitude_error = (
+                    actual_lon.to_value(u.deg) - longitude + 180
+                ) % 360 - 180
+
+                self.assertAlmostEqual(
+                    longitude_error,
+                    0.0,
+                    places=10,
+                )
+
+                self.assertAlmostEqual(
+                    actual_lat.to_value(u.deg),
+                    latitude,
+                    places=10,
+                )
+
+    def test_life_local_zodi_coordinates_invalid_inputs(self):
+        """Reject invalid target indices and observation times."""
+        obs = SimpleNamespace()
+
+        tl = SimpleNamespace(nStars=1)
+
+        time = Time(60634.0, format="mjd", scale="tai")
+
+        for invalid_index in (-1, 1, True, 0.5):
+            with self.subTest(sInd=invalid_index):
+                with self.assertRaises(ValueError):
+                    self.zodi.get_life_local_zodi_coordinates(
+                        obs,
+                        tl,
+                        invalid_index,
+                        time,
+                    )
+
+        with self.assertRaises(TypeError):
+            self.zodi.get_life_local_zodi_coordinates(
+                obs,
+                tl,
+                0,
+                60634.0,
+            )
+
+        with self.assertRaises(ValueError):
+            self.zodi.get_life_local_zodi_coordinates(
+                obs,
+                tl,
+                0,
+                Time([60634.0, 60635.0], format="mjd"),
+            )
 
     def test_exozodi_radiance_units_and_shape(self):
         """Verify spectral radiance units, shape, and positivity."""
