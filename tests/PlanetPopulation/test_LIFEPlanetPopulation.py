@@ -264,6 +264,77 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing P-Pop columns"):
             pop.get_ppop_universe(0)
 
+    def test_stellar_identifier_lookup(self):
+        """Resolve original P-Pop identifiers independently of target ordering."""
+        pop = LIFEPlanetPopulation(**self.specs)
+
+        self.assertEqual(pop.get_ppop_star_id("STAR_A"), 0)
+        self.assertEqual(pop.get_ppop_star_id("star_a"), 0)
+        self.assertEqual(pop.get_ppop_star_id(" STAR_ A "), 0)
+        self.assertEqual(pop.get_ppop_star_id("STAR_B"), 1)
+
+        names = ["STAR_B", "STAR_A"]
+
+        np.testing.assert_array_equal(
+            [pop.get_ppop_star_id(name) for name in names],
+            [1, 0],
+        )
+
+        with self.assertRaisesRegex(ValueError, "Unverified P-Pop"):
+            pop.get_ppop_star_id("UNKNOWN")
+
+        self.assertEqual(pop._outspec["ppop_verified_star_count"], 2)
+
+    def test_explicit_generating_star_mapping(self):
+        """Identify generating stars without any planetary records."""
+        specs = dict(self.specs)
+        specs["ppop_nstars"] = 3
+
+        pop = LIFEPlanetPopulation(**specs)
+
+        with self.assertRaisesRegex(ValueError, "Unverified P-Pop"):
+            pop.get_ppop_star_id("STAR_C")
+
+        pop = LIFEPlanetPopulation(
+            **specs,
+            ppop_star_names=["STAR_A", "STAR_B", "STAR_C"],
+        )
+
+        self.assertEqual(pop.get_ppop_star_id("STAR_C"), 2)
+        self.assertEqual(pop._outspec["ppop_verified_star_count"], 3)
+
+        self.assertEqual(
+            pop._outspec["ppop_star_names"],
+            ["STAR_A", "STAR_B", "STAR_C"],
+        )
+
+        self.assertAlmostEqual(pop.eta, 3 / (3 * 3))
+
+    def test_invalid_generating_star_mapping(self):
+        """Reject incomplete, ambiguous or inconsistent stellar mappings."""
+        for names, message in (
+            (["STAR_A"], "one name per generating star"),
+            (["STAR_A", "star_a"], "Duplicate normalized"),
+            (["STAR_B", "STAR_A"], "mapping disagrees"),
+            (["STAR_A", "UNKNOWN"], "mapping disagrees"),
+            (["STAR_A", ""], "Empty P-Pop"),
+        ):
+            with self.subTest(names=names):
+                with self.assertRaisesRegex(ValueError, message):
+                    LIFEPlanetPopulation(
+                        **self.specs,
+                        ppop_star_names=names,
+                    )
+
+    def test_ambiguous_catalog_star_names(self):
+        """Reject one normalized stellar name assigned to different Nstar IDs."""
+        self.rows[2] = (2, 1, "star_a", 3, 0.2, 1, 1.5, 2, 0.3, 3, 5)
+
+        self.write_catalog()
+
+        with self.assertRaisesRegex(ValueError, "multiple Nstar identifiers"):
+            LIFEPlanetPopulation(**self.specs)
+
     def test_no_fallback_random_generator(self):
         """Ensure generation methods cannot silently draw new planets."""
         pop = LIFEPlanetPopulation(**self.specs)

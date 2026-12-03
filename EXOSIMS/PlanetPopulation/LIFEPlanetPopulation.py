@@ -29,6 +29,9 @@ class LIFEPlanetPopulation(PlanetPopulation):
             Number of generated universes, including empty ones.
         ppop_nstars (int):
             Number of generating stars per universe, before target filtering.
+        ppop_star_names (list of str or None):
+            Original generating-star names, ordered by P-Pop Nstar identifier.
+            Required to identify generating stars without any planet records.
         **specs (dict):
             Configuration passed to the inherited EXOSIMS module.
 
@@ -62,6 +65,7 @@ class LIFEPlanetPopulation(PlanetPopulation):
         ppop_catalog=None,
         ppop_total_universes=None,
         ppop_nstars=None,
+        ppop_star_names=None,
         **specs,
     ):
         """Initialize fixed P-Pop catalog metadata without resampling.
@@ -73,6 +77,8 @@ class LIFEPlanetPopulation(PlanetPopulation):
                 Number of generated universes, including empty ones.
             ppop_nstars (int):
                 Number of generating stars per universe, before target filtering.
+            ppop_star_names (list of str or None):
+                Original generating-star names, indexed by P-Pop Nstar.
             **specs (dict):
                 Configuration passed to the inherited EXOSIMS module.
         """
@@ -122,6 +128,26 @@ class LIFEPlanetPopulation(PlanetPopulation):
         self.ppop_total_universes = int(ppop_total_universes)
         self.ppop_nstars = int(ppop_nstars)
 
+        self.ppop_star_names = None
+
+        if ppop_star_names is not None:
+            if not isinstance(ppop_star_names, (list, tuple, np.ndarray)):
+                raise TypeError("ppop_star_names must be a sequence of names.")
+
+            if len(ppop_star_names) != self.ppop_nstars:
+                raise ValueError(
+                    "ppop_star_names must contain one name per generating star."
+                )
+
+            self.ppop_star_names = list(ppop_star_names)
+
+            normalized_names = [
+                self._normalize_star_name(name) for name in self.ppop_star_names
+            ]
+
+            if len(set(normalized_names)) != self.ppop_nstars:
+                raise ValueError("Duplicate normalized P-Pop generating-star names.")
+
         columns = {
             "Nuniverse",
             "Nstar",
@@ -160,11 +186,11 @@ class LIFEPlanetPopulation(PlanetPopulation):
                     raise ValueError("P-Pop universe ID outside configured range.")
                 if not 0 <= star_id < self.ppop_nstars:
                     raise ValueError("P-Pop star index outside configured range.")
-                star_name = "".join(row["name"].split()).casefold()
-                if not star_name:
-                    raise ValueError("Empty P-Pop host-star name.")
+                star_name = self._normalize_star_name(row["name"])
+
                 if star_id in source_names and source_names[star_id] != star_name:
                     raise ValueError("Inconsistent P-Pop Nstar-to-name mapping.")
+
                 source_names[star_id] = star_name
 
                 for column, bounds in observed.items():
@@ -184,6 +210,24 @@ class LIFEPlanetPopulation(PlanetPopulation):
 
         if count == 0:
             raise ValueError("Catalog contains no planets; eta cannot be derived.")
+
+        if len(set(source_names.values())) != len(source_names):
+            raise ValueError("One P-Pop star name maps to multiple Nstar identifiers.")
+
+        if self.ppop_star_names is not None:
+            for star_id, name in source_names.items():
+                if normalized_names[star_id] != name:
+                    raise ValueError(
+                        "Explicit generating-star mapping disagrees with "
+                        f"P-Pop records for Nstar={star_id}."
+                    )
+
+            source_names = dict(enumerate(normalized_names))
+
+        self._ppop_star_names_by_id = dict(source_names)
+        self._ppop_star_ids_by_name = {
+            name: star_id for star_id, name in source_names.items()
+        }
 
         self.ppop_planet_count = count
         self.ppop_nonempty_universes = len(seen_universes)
@@ -216,6 +260,55 @@ class LIFEPlanetPopulation(PlanetPopulation):
         self._outspec["ppop_nonempty_universes"] = self.ppop_nonempty_universes
         self._outspec["ppop_empirical_eta"] = self.ppop_empirical_eta
         self._outspec["ppop_ranges_are_empirical"] = True
+        self._outspec["ppop_verified_star_count"] = len(self._ppop_star_names_by_id)
+
+    @staticmethod
+    def _normalize_star_name(name):
+        """Normalize a stellar identifier for catalog matching.
+
+        Args:
+            name (str):
+                Original stellar identifier.
+
+        Returns:
+            str:
+                Case-insensitive identifier without whitespace.
+        """
+        if not isinstance(name, str):
+            raise TypeError("Stellar identifiers must be strings.")
+
+        normalized = "".join(name.split()).casefold()
+
+        if not normalized:
+            raise ValueError("Empty P-Pop host-star name.")
+
+        return normalized
+
+    def get_ppop_star_id(self, name):
+        """Resolve a stellar name to its original P-Pop identifier.
+
+        Args:
+            name (str):
+                Stellar identifier from the EXOSIMS TargetList.
+
+        Returns:
+            int:
+                Original P-Pop Nstar identifier.
+
+        Raises:
+            ValueError:
+                The stellar identifier cannot be verified against the
+                planetary catalog or explicit generating-star mapping.
+        """
+        normalized = self._normalize_star_name(name)
+
+        if normalized not in self._ppop_star_ids_by_name:
+            raise ValueError(
+                f"Unverified P-Pop stellar identifier: {name!r}. "
+                "Provide the original generating-star mapping if required."
+            )
+
+        return self._ppop_star_ids_by_name[normalized]
 
     @staticmethod
     def _read_ppop_rows(catalog_path):
