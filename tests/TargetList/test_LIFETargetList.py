@@ -25,6 +25,7 @@ from unittest.mock import patch
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
 from astropy.time import Time
 from EXOSIMS.Completeness.LIFECompleteness import LIFECompleteness
+from EXOSIMS.MissionSim import MissionSim
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
@@ -1895,6 +1896,102 @@ class TestLIFETargetList(unittest.TestCase):
             survey.partialSpectra,
             np.zeros(su.nPlans, dtype=int),
         )
+
+    def test_full_life_mission_sim_initialization(self):
+        """Initialize a LIFE mission through the standard EXOSIMS backbone."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+            nopar=True,
+            checkInputs=True,
+        )
+
+        mission = MissionSim(**deepcopy(specs))
+
+        survey = mission.SurveySimulation
+        su = mission.SimulatedUniverse
+        tl = mission.TargetList
+
+        self.assertIsInstance(survey, LIFESurveySimulation)
+        self.assertIsInstance(su, LIFESimulatedUniverse)
+        self.assertIsInstance(tl, LIFETargetList)
+
+        # MissionSim must expose the existing initialized modules.
+        module_names = (
+            "StarCatalog",
+            "PlanetPopulation",
+            "PlanetPhysicalModel",
+            "OpticalSystem",
+            "ZodiacalLight",
+            "BackgroundSources",
+            "PostProcessing",
+            "Completeness",
+            "TargetList",
+            "SimulatedUniverse",
+            "Observatory",
+            "TimeKeeping",
+        )
+
+        for name in module_names:
+            with self.subTest(module=name):
+                self.assertIs(
+                    getattr(mission, name),
+                    getattr(survey, name),
+                )
+
+        self.assertIs(mission.modules, survey.modules)
+
+        self.assertIs(
+            mission.modules["SurveySimulation"],
+            survey,
+        )
+
+        self.assertIs(
+            mission.modules["SurveyEnsemble"],
+            mission.SurveyEnsemble,
+        )
+
+        self.assertEqual(
+            mission.SurveyEnsemble._modtype,
+            "SurveyEnsemble",
+        )
+
+        # Preserve independent planning and mission populations.
+        self.assertIsNot(
+            mission.Completeness.PlanetPopulation,
+            mission.PlanetPopulation,
+        )
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 2)
+        self.assertEqual(mission.seed, 42)
+        self.assertEqual(mission.seed, survey.seed)
+
+        self.assertTrue(mission.Observatory.havejplephem)
+        self.assertTrue(mission.Observatory.has_earth_pos_interp)
+        self.assertTrue(mission.checkInputs)
+        self.assertTrue(mission.nopar)
+
+        self.assertEqual(
+            mission.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        self.assertEqual(survey.DRM, [])
+
+        # Verify that the conventional output specification is available.
+        outspec = mission.genOutSpec()
+
+        self.assertIsInstance(outspec, dict)
+        self.assertIn("modules", outspec)
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
