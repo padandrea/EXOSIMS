@@ -10,9 +10,10 @@ from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 class LIFECompleteness(Completeness):
     """LIFE completeness using thermal-IR detection calculations.
 
-    The detection-statistics estimator is implemented first.
-    EXOSIMS completeness interfaces remain explicitly unsupported
-    until LIFE planet populations and spectral rates are connected.
+    Physical detection times are evaluated over fixed P-Pop planetary
+    systems using explicit reference observing conditions.
+    Conventional EXOSIMS completeness interfaces remain unsupported
+    until population statistics are connected to TargetList initialization.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -301,6 +302,152 @@ class LIFECompleteness(Completeness):
             "expected_detections": float(np.mean(counts)),
             "probability_at_least_one": float(np.mean(counts > 0)),
         }
+
+    def get_ppop_detection_times(self, TL, sInd, mode):
+        """Calculate reference detection times for one P-Pop target.
+
+        Args:
+            TL (TargetList):
+                Target list providing stellar properties and reference
+                observing conditions.
+            sInd (int):
+                Filtered EXOSIMS target-star index.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            astropy.units.Quantity:
+                Required integration times in seconds, shape
+                (n_universes, max_planets). Missing and unreachable
+                planets are represented by positive infinity.
+
+        Raises:
+            ValueError:
+                Invalid target index, inconsistent stellar distances or
+                ambiguous system-level exozodiacal dust values.
+            NotImplementedError:
+                Required LIFE population or observation interfaces are
+                unavailable.
+
+        Notes:
+            Uses the Completeness planning population rather than the
+            selected SimulatedUniverse realization. All planets in each
+            system are evaluated together to include companion photon noise.
+            Reference geometry is fixed and orbital motion during an
+            observation is not included.
+        """
+        if (
+            isinstance(sInd, (bool, np.bool_))
+            or not isinstance(sInd, (int, np.integer))
+            or not 0 <= sInd < TL.nStars
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        population = self.PlanetPopulation
+        physical_model = self.PlanetPhysicalModel
+        optical_system = TL.OpticalSystem
+
+        for owner, method in (
+            (population, "get_ppop_star_id"),
+            (population, "get_ppop_systems"),
+            (physical_model, "get_thermal_spectrum"),
+            (TL, "life_reference_context"),
+            (optical_system, "get_life_reference_detection_metrics"),
+        ):
+            if not callable(getattr(owner, method, None)):
+                raise NotImplementedError(
+                    f"LIFE population detection times require {method}."
+                )
+
+        star_id = population.get_ppop_star_id(TL.Name[sInd])
+        systems = population.get_ppop_systems(star_id)
+
+        wavelengths, bin_widths = optical_system.get_spectral_bins_from_mode(mode)
+
+        context = dict(
+            TL.life_reference_context(
+                TL,
+                sInd,
+                None,
+                None,
+                mode,
+                None,
+            )
+        )
+
+        # Planet properties come from the planning population rather than
+        # the hypothetical reference planet used for sensitivity calculations.
+        context.pop("temperature")
+        context.pop("position_angle")
+        context.pop("nEZ")
+
+        stellar_spectrum = TL.blackbody_photon_flux_density(
+            wavelengths,
+            TL.Teff[sInd],
+            TL.radius[sInd],
+            TL.dist[sInd],
+        )[0]
+
+        observing_inputs = {
+            "TL": TL,
+            "sInd": int(sInd),
+            "wavelengths": wavelengths,
+            "bin_widths": bin_widths,
+            "stellar_angular_radius": TL.diameter[sInd] / 2,
+            "stellar_spectral_flux": stellar_spectrum,
+            "mode": mode,
+            **context,
+        }
+
+        universes = []
+
+        for system in systems:
+            n_planets = len(system["Rp"])
+
+            if not np.allclose(
+                system["star_distance"].to_value(u.pc),
+                TL.dist[sInd].to_value(u.pc),
+                rtol=1e-4,
+                atol=1e-4,
+            ):
+                raise ValueError("P-Pop and TargetList stellar distances disagree.")
+
+            spectra = physical_model.get_thermal_spectrum(
+                wavelengths=wavelengths,
+                temperatures=system["Tp"],
+                radii=system["Rp"],
+                distances=system["star_distance"],
+            )
+
+            universe = {
+                "planet_sky_positions": system["planet_sky_positions"],
+                "planet_spectral_fluxes": spectra,
+            }
+
+            if n_planets:
+                dust_levels = np.asarray(system["nEZ"], dtype=float)
+
+                if (
+                    dust_levels.shape != (n_planets,)
+                    or np.any(~np.isfinite(dust_levels))
+                    or np.any(dust_levels < 0)
+                    or not np.all(dust_levels == dust_levels[0])
+                ):
+                    raise ValueError("P-Pop requires one unambiguous system-level nEZ.")
+
+                universe["nEZ"] = float(dust_levels[0])
+
+            universes.append(universe)
+
+        # The evaluator calculates required integration time from spectral
+        # rates. A one-second exposure supplies its separate SNR evaluation
+        # input without imposing a detection-time cutoff.
+        return self.detection_times_from_evaluator(
+            optical_system.get_life_reference_detection_metrics,
+            observing_inputs,
+            universes,
+            1 * u.s,
+        )
 
     def target_completeness(self, TL):
         """Require LIFE-specific planet-population detection calculations.

@@ -1,14 +1,21 @@
 """Unit tests for LIFE completeness detection statistics."""
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import astropy.units as u
 import numpy as np
-from unittest.mock import Mock
+from astropy.coordinates import SkyCoord
 
 from tests.SurveySimulation.test_LIFESurveySimulation import _detection_case
 from EXOSIMS.Completeness.LIFECompleteness import LIFECompleteness
+from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
+from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.Completeness import Completeness
+from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
+from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
 
 
 class TestLIFECompleteness(unittest.TestCase):
@@ -349,6 +356,278 @@ class TestLIFECompleteness(unittest.TestCase):
                 [self.make_planet_universe(1)],
                 1 * u.h,
             )
+
+    def make_ppop_detection_case(
+        self,
+        companion_nEZ=1.0,
+        companion_distance=10.0,
+    ):
+        """Construct a physical planning population and reference target list."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+
+        path = Path(temp.name) / "ppop.txt"
+
+        columns = (
+            "Nuniverse Nstar name Rp Mp Porb ap ep ip Omegap "
+            "omegap thetap rp AngSep Abond AgeomVIS AgeomMIR Tp Ds z"
+        ).split()
+
+        def planet(universe_id, radius, a, anomaly, nEZ, distance=10.0):
+            """Construct one physical planetary catalog record."""
+            return (
+                universe_id,
+                0,
+                "STAR_A",
+                radius,
+                radius**3,
+                365.25 * a**1.5,
+                a,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                anomaly,
+                a,
+                a / distance,
+                0.3,
+                0.2,
+                0.05,
+                288.0,
+                distance,
+                nEZ,
+            )
+
+        rows = [
+            planet(0, 1.0, 1.0, 0.0, 1.0),
+            planet(
+                0,
+                5.0,
+                1.5,
+                0.7,
+                companion_nEZ,
+                companion_distance,
+            ),
+            planet(2, 1.0, 1.0, 0.0, 1.0),
+            planet(3, 1.0, 1.0, 0.0, 20.0),
+        ]
+
+        with path.open("w", encoding="utf-8") as stream:
+            stream.write("P-Pop test catalog\n")
+            stream.write("\t".join(columns) + "\n")
+
+            for row in rows:
+                stream.write("\t".join(map(str, row)) + "\n")
+
+        comp = LIFECompleteness(
+            ppop_catalog=path,
+            ppop_total_universes=4,
+            ppop_nstars=2,
+            ppop_star_names=["STAR_A", "STAR_B"],
+            modules={
+                "PlanetPopulation": "LIFEPlanetPopulation",
+                "PlanetPhysicalModel": "LIFEPlanetPhysicalModel",
+            },
+            cachedir=temp.name,
+            verbose=False,
+        )
+
+        tl = object.__new__(LIFETargetList)
+
+        # Deliberately reverse the generating-star order.
+        tl.Name = np.array(["STAR_B", "STAR_A"])
+        tl.nStars = 2
+        tl.Teff = np.array([5772.0, 5772.0]) * u.K
+        tl.radius = np.array([1.0, 1.0]) * u.Rsun
+        tl.dist = np.array([10.0, 10.0]) * u.pc
+        tl.L = np.array([1.0, 1.0])
+        tl.diameter = 2.0 * (tl.radius / tl.dist).decompose().value * u.rad
+
+        tl.coords = SkyCoord(
+            ra=[0.0, 45.0] * u.deg,
+            dec=[0.0, 20.0] * u.deg,
+            distance=tl.dist,
+            frame="icrs",
+        )
+
+        tl.ZodiacalLight = LIFEZodiacalLight(verbose=False)
+
+        tl.OpticalSystem = LIFEOpticalSystem(
+            pupilDiam=3.0,
+            obscurFac=0.0,
+            scienceInstruments=[
+                {
+                    "name": "LIFE-spectrometer",
+                    "QE": 0.7,
+                    "optics": 0.8,
+                }
+            ],
+            starlightSuppressionSystems=[
+                {
+                    "name": "nuller",
+                    "lam": 10000,
+                    "optics": 0.75,
+                }
+            ],
+            observingModes=[
+                {
+                    "instName": "LIFE-spectrometer",
+                    "systName": "nuller",
+                    "SNR": 5.0,
+                    "LIFE_lambda_min": 10000,
+                    "LIFE_lambda_max": 12000,
+                    "LIFE_background_method": "fourier",
+                    "LIFE_exozodi_method": "hankel_log",
+                    "LIFE_local_zodi_method": "analytic",
+                    "LIFE_fov_boundary": "circle",
+                    "LIFE_fov_taper": "none",
+                }
+            ],
+            verbose=False,
+        )
+
+        tl.life_reference_context = tl.make_life_reference_context(
+            LIFEObservatory,
+            nulling_baseline=20.0 * u.m,
+            baseline_ratio=6.0,
+            nulling_baseline_range=(10.0, 100.0),
+            imaging_baseline_range=None,
+            rotation_angles=np.array([0.0, 60.0, 120.0]) * u.deg,
+            temperature=500.0 * u.K,
+            position_angle=90.0 * u.deg,
+            nEZ=99.0,
+            local_zodi_longitude=135.0 * u.deg,
+            detector_pixels_per_output=3.0,
+            sky_positions=None,
+            pixel_solid_angles=None,
+        )
+
+        return comp, tl, tl.OpticalSystem.observingModes[0]
+
+    def test_ppop_physical_detection_times(self):
+        """Connect the real planning population to LIFE spectral physics."""
+        comp, tl, mode = self.make_ppop_detection_case()
+
+        times = comp.get_ppop_detection_times(tl, 1, mode)
+        seconds = times.to_value(u.s)
+
+        self.assertEqual(times.shape, (4, 2))
+
+        self.assertTrue(np.all(np.isfinite(seconds[0])))
+        self.assertTrue(np.all(np.isposinf(seconds[1])))
+        self.assertTrue(np.isfinite(seconds[2, 0]))
+        self.assertTrue(np.isposinf(seconds[2, 1]))
+        self.assertTrue(np.isfinite(seconds[3, 0]))
+        self.assertTrue(np.isposinf(seconds[3, 1]))
+
+        # Companion-planet photon noise increases the required exposure.
+        self.assertGreater(seconds[0, 0], seconds[2, 0])
+
+        # Higher exozodiacal emission increases the required exposure.
+        self.assertGreater(seconds[3, 0], seconds[2, 0])
+
+        OS = tl.OpticalSystem
+        wavelengths, widths = OS.get_spectral_bins_from_mode(mode)
+
+        context = tl.life_reference_context(tl, 1, None, None, mode, None)
+
+        context.pop("temperature")
+        context.pop("position_angle")
+        context.pop("nEZ")
+
+        stellar_spectrum = tl.blackbody_photon_flux_density(
+            wavelengths,
+            tl.Teff[1],
+            tl.radius[1],
+            tl.dist[1],
+        )[0]
+
+        systems = comp.PlanetPopulation.get_ppop_systems(0)
+
+        for universe_id in (0, 2, 3):
+            system = systems[universe_id]
+
+            spectra = comp.PlanetPhysicalModel.get_thermal_spectrum(
+                wavelengths,
+                system["Tp"],
+                system["Rp"],
+                system["star_distance"],
+            )
+
+            direct = OS.get_life_reference_detection_metrics(
+                tl,
+                sInd=1,
+                wavelengths=wavelengths,
+                bin_widths=widths,
+                planet_sky_positions=system["planet_sky_positions"],
+                planet_spectral_fluxes=spectra,
+                stellar_angular_radius=tl.diameter[1] / 2,
+                stellar_spectral_flux=stellar_spectrum,
+                mode=mode,
+                integration_time=1 * u.s,
+                nEZ=float(system["nEZ"][0]),
+                **context,
+            )
+
+            expected = direct["required_integration_time"]
+
+            np.testing.assert_allclose(
+                seconds[universe_id, : len(expected)],
+                expected.to_value(u.s),
+                rtol=1e-12,
+            )
+
+        budget = 1.01 * np.max(seconds[np.isfinite(seconds)]) * u.s
+
+        statistics = comp.detection_statistics(times, budget)
+
+        self.assertAlmostEqual(
+            statistics["expected_detections"],
+            1.0,
+        )
+
+        self.assertAlmostEqual(
+            statistics["probability_at_least_one"],
+            0.75,
+        )
+
+    def test_ppop_empty_and_unknown_targets(self):
+        """Distinguish verified empty systems from unknown target stars."""
+        comp, tl, mode = self.make_ppop_detection_case()
+
+        with patch.object(
+            tl.OpticalSystem,
+            "get_life_reference_detection_metrics",
+            side_effect=AssertionError("Empty system evaluated."),
+        ):
+            times = comp.get_ppop_detection_times(tl, 0, mode)
+
+        self.assertEqual(times.shape, (4, 0))
+
+        statistics = comp.detection_statistics(times, 100 * u.h)
+
+        self.assertEqual(statistics["expected_detections"], 0.0)
+        self.assertEqual(statistics["probability_at_least_one"], 0.0)
+
+        tl.Name[0] = "UNKNOWN"
+
+        with self.assertRaisesRegex(ValueError, "Unverified P-Pop"):
+            comp.get_ppop_detection_times(tl, 0, mode)
+
+        with self.assertRaisesRegex(ValueError, "valid target star"):
+            comp.get_ppop_detection_times(tl, 2, mode)
+
+    def test_ppop_inconsistent_system_properties(self):
+        """Reject ambiguous dust levels and incompatible stellar distances."""
+        for options, message in (
+            ({"companion_nEZ": 5.0}, "system-level nEZ"),
+            ({"companion_distance": 20.0}, "stellar distances disagree"),
+        ):
+            with self.subTest(options=options):
+                comp, tl, mode = self.make_ppop_detection_case(**options)
+
+                with self.assertRaisesRegex(ValueError, message):
+                    comp.get_ppop_detection_times(tl, 1, mode)
 
     def test_real_survey_detection_integration(self):
         """Reuse the existing physical LIFE SurveySimulation test case."""
