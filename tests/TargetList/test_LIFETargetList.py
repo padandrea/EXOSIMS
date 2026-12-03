@@ -34,6 +34,9 @@ from EXOSIMS.Prototypes.TargetList import TargetList
 from EXOSIMS.SimulatedUniverse.LIFESimulatedUniverse import (
     LIFESimulatedUniverse,
 )
+from EXOSIMS.SurveySimulation.LIFESurveySimulation import (
+    LIFESurveySimulation,
+)
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
 
@@ -1777,6 +1780,121 @@ class TestLIFETargetList(unittest.TestCase):
         )
 
         self.assertFalse(np.any(restricted_visibility))
+
+    def test_full_life_survey_simulation_initialization(self):
+        """Initialize LIFE survey modules through the inherited constructor."""
+        specs = self.make_full_life_target_list_specs()
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        obs = survey.Observatory
+        tk = survey.TimeKeeping
+        osys = survey.OpticalSystem
+
+        # Verify module identity and independent planning population.
+        self.assertIsInstance(su, LIFESimulatedUniverse)
+        self.assertIsInstance(tl, LIFETargetList)
+        self.assertIsInstance(obs, LIFEObservatory)
+        self.assertIsInstance(osys, LIFEOpticalSystem)
+
+        self.assertIs(tl, su.TargetList)
+        self.assertIs(osys, tl.OpticalSystem)
+        self.assertIs(survey.ZodiacalLight, tl.ZodiacalLight)
+        self.assertIs(survey.Completeness, tl.Completeness)
+        self.assertIs(survey.PlanetPopulation, su.PlanetPopulation)
+        self.assertIsNot(
+            survey.Completeness.PlanetPopulation,
+            survey.PlanetPopulation,
+        )
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 2)
+
+        # Verify mission time and ephemeris initialization.
+        self.assertTrue(obs.havejplephem)
+        self.assertTrue(obs.has_earth_pos_interp)
+        self.assertEqual(tk.currentTimeNorm, 0.0 * u.day)
+
+        self.assertAlmostEqual(
+            (tk.missionFinishAbs - tk.missionStart).to_value(u.day),
+            10.0,
+        )
+
+        # Verify inherited visibility-map initialization.
+        mode = tl.filter_mode
+        system = mode["syst"]["name"]
+
+        self.assertEqual(survey.koTimes.size, 10)
+
+        visibility = survey.koMaps[system]
+
+        self.assertEqual(visibility.shape, (tl.nStars, 10))
+        self.assertEqual(visibility.dtype, np.dtype(bool))
+
+        # Verify conventional zodiacal-map interface compatibility.
+        fz_map = survey.ZodiacalLight.fZMap[system]
+
+        self.assertEqual(fz_map.shape, visibility.shape)
+        self.assertTrue(np.all(np.isfinite(fz_map)))
+        self.assertTrue(np.all(fz_map >= 0))
+
+        # The current LIFE rate provider uses fixed reference conditions.
+        # These are not yet mission-time-optimized integration times.
+        self.assertEqual(
+            survey.intTimesIntTimeFilter.shape,
+            (tl.nStars,),
+        )
+
+        expected_times = (
+            osys.calc_intTime(
+                tl,
+                np.arange(tl.nStars),
+                None,
+                None,
+                tl.int_dMag,
+                tl.int_WA,
+                mode,
+                TK=tk,
+            )
+            * mode["timeMultiplier"]
+        )
+
+        np.testing.assert_allclose(
+            survey.intTimesIntTimeFilter.to_value(u.day),
+            expected_times.to_value(u.day),
+            rtol=1e-12,
+        )
+
+        # Verify initial mission bookkeeping.
+        self.assertEqual(survey.DRM, [])
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.zeros(tl.nStars, dtype=int),
+        )
+
+        np.testing.assert_array_equal(
+            survey.fullSpectra,
+            np.zeros(su.nPlans, dtype=int),
+        )
+
+        np.testing.assert_array_equal(
+            survey.partialSpectra,
+            np.zeros(su.nPlans, dtype=int),
+        )
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
