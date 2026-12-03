@@ -12,8 +12,10 @@ class LIFECompleteness(Completeness):
 
     Physical detection times are evaluated over fixed P-Pop planetary
     systems using explicit reference observing conditions.
-    Conventional EXOSIMS completeness interfaces remain unsupported
-    until population statistics are connected to TargetList initialization.
+
+    Conventional completeness interfaces return the probability of at
+    least one detection. Expected detection counts are available through
+    the LIFE-specific population statistics interface.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -449,21 +451,174 @@ class LIFECompleteness(Completeness):
             1 * u.s,
         )
 
+    def clear_ppop_detection_cache(self):
+        """Clear cached population detection times.
+
+        Call this method before evaluating modified observing configurations
+        or physical models when those objects have been changed in place.
+        """
+        self._ppop_detection_cache = {}
+        self._ppop_detection_cache_scope = None
+
+    def get_ppop_detection_statistics(self, intTimes, TL, sInds, mode):
+        """Calculate population detection statistics for requested targets.
+
+        Args:
+            intTimes (astropy.units.Quantity):
+                Finite nonnegative integration times, scalar or one value
+                per target, with time units.
+            TL (TargetList):
+                Target list supplying stellar properties and reference
+                observing conditions.
+            sInds (array-like):
+                Filtered EXOSIMS target-star indices.
+            mode (dict):
+                EXOSIMS observing-mode configuration.
+
+        Returns:
+            dict:
+                Arrays named expected_detections and probability_at_least_one,
+                each with shape (n_targets,).
+
+        Notes:
+            Detection times are reused for unchanged reference observing
+            conditions. Replacing the TargetList, observing mode, population,
+            physical model, OpticalSystem, ZodiacalLight or reference context
+            invalidates the cache.
+
+            In-place changes to instrument or background configurations
+            require explicit cache invalidation.
+        """
+        if not isinstance(intTimes, u.Quantity):
+            raise TypeError("intTimes must be an Astropy Quantity.")
+
+        indices = np.atleast_1d(np.asarray(sInds))
+        seconds = np.atleast_1d(np.asarray(intTimes.to_value(u.s), dtype=float))
+
+        if indices.ndim != 1 or (
+            indices.size and not np.issubdtype(indices.dtype, np.integer)
+        ):
+            raise ValueError("sInds must contain integer target indices.")
+
+        if np.any((indices < 0) | (indices >= TL.nStars)):
+            raise ValueError("sInds contains an invalid target index.")
+
+        if seconds.ndim != 1 or np.any(~np.isfinite(seconds) | (seconds < 0)):
+            raise ValueError("Integration times must be finite and nonnegative.")
+
+        if seconds.size == 1:
+            seconds = np.repeat(seconds, indices.size)
+        elif seconds.size != indices.size:
+            raise ValueError("Provide one integration time or one value per target.")
+
+        expected = np.empty(indices.size, dtype=float)
+        probability = np.empty(indices.size, dtype=float)
+
+        if indices.size == 0:
+            return {
+                "expected_detections": expected,
+                "probability_at_least_one": probability,
+            }
+
+        scope = (
+            TL,
+            mode,
+            self.PlanetPopulation,
+            self.PlanetPhysicalModel,
+            TL.OpticalSystem,
+            TL.ZodiacalLight,
+            TL.life_reference_context,
+        )
+
+        previous_scope = getattr(
+            self,
+            "_ppop_detection_cache_scope",
+            None,
+        )
+
+        if previous_scope is None or any(
+            current is not previous for current, previous in zip(scope, previous_scope)
+        ):
+            self.clear_ppop_detection_cache()
+            self._ppop_detection_cache_scope = scope
+
+        for index, (sInd, integration_time) in enumerate(zip(indices, seconds)):
+            star_id = self.PlanetPopulation.get_ppop_star_id(TL.Name[sInd])
+
+            coords = TL.coords[sInd].icrs
+
+            # Use physical stellar identity rather than mutable target-list
+            # indices, so filtering and reordering do not corrupt the cache.
+            key = (
+                star_id,
+                float(mode["SNR"]),
+                float(TL.Teff[sInd].to_value(u.K)),
+                float(TL.radius[sInd].to_value(u.m)),
+                float(TL.dist[sInd].to_value(u.pc)),
+                float(TL.diameter[sInd].to_value(u.rad)),
+                float(TL.L[sInd]),
+                float(coords.ra.to_value(u.rad)),
+                float(coords.dec.to_value(u.rad)),
+            )
+
+            if key not in self._ppop_detection_cache:
+                self._ppop_detection_cache[key] = self.get_ppop_detection_times(
+                    TL,
+                    int(sInd),
+                    mode,
+                )
+
+            statistics = self.detection_statistics(
+                self._ppop_detection_cache[key],
+                integration_time * u.s,
+            )
+
+            expected[index] = statistics["expected_detections"]
+            probability[index] = statistics["probability_at_least_one"]
+
+        return {
+            "expected_detections": expected,
+            "probability_at_least_one": probability,
+        }
+
     def target_completeness(self, TL):
-        """Require LIFE-specific planet-population detection calculations.
+        """Calculate nominal single-visit LIFE completeness.
 
         Args:
             TL (TargetList):
-                Target list supplying stellar properties.
+                Target list with reference integration times and observing
+                mode already initialized.
 
-        Raises:
-            NotImplementedError:
-                The LIFE-specific implementation is not available.
+        Returns:
+            numpy.ndarray:
+                Probability of at least one detection for each target,
+                shape (n_stars,). NaN denotes an undefined nominal
+                reference integration time.
         """
-        raise NotImplementedError(
-            "LIFE target completeness requires simulated planetary systems "
-            "and physically calculated detection times."
+        seconds = np.asarray(
+            TL.int_tmin.to_value(u.s),
+            dtype=float,
         )
+
+        if seconds.shape != (TL.nStars,):
+            raise ValueError("Reference integration times must match the target list.")
+
+        completeness = np.full(TL.nStars, np.nan)
+
+        # An unreachable hypothetical reference planet does not imply that
+        # all planets in the planning population are undetectable.
+        valid = np.flatnonzero(~np.isnan(seconds))
+
+        statistics = self.get_ppop_detection_statistics(
+            TL.int_tmin[valid],
+            TL,
+            valid,
+            TL.filter_mode,
+        )
+
+        completeness[valid] = statistics["probability_at_least_one"]
+
+        return completeness
 
     def comp_per_intTime(
         self,
@@ -478,7 +633,7 @@ class LIFECompleteness(Completeness):
         C_sp=None,
         TK=None,
     ):
-        """Require LIFE completeness as a function of integration time.
+        """Calculate LIFE completeness under fixed reference conditions.
 
         Args:
             intTimes (astropy.units.Quantity):
@@ -488,29 +643,47 @@ class LIFECompleteness(Completeness):
             sInds (array-like):
                 Indices of target stars.
             fZ (astropy.units.Quantity or None):
-                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
-                specified.
+                Conventional local-zodi input; unused by the fixed
+                reference observation model.
             JEZ (astropy.units.Quantity or None):
-                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
-                when specified.
-            WA (astropy.units.Quantity):
-                Planet angular separation from the host star.
+                Conventional exozodi input; replaced by population
+                system-level dust values.
+            WA (astropy.units.Quantity or None):
+                Conventional working angle; replaced by population
+                planetary sky positions.
             mode (dict):
                 EXOSIMS observing-mode configuration.
             C_b (astropy.units.Quantity or None):
-                Optional cached background rate.
+                Conventional cached background rate; unsupported.
             C_sp (astropy.units.Quantity or None):
-                Optional cached systematic rate.
+                Conventional cached systematic rate; unsupported.
             TK (TimeKeeping or None):
-                Optional mission-time context.
+                Mission-time context; unsupported by this fixed
+                reference completeness calculation.
+
+        Returns:
+            numpy.ndarray:
+                Probability of at least one detection, shape (n_targets,).
 
         Raises:
             NotImplementedError:
-                The LIFE-specific implementation is not available.
+                Mission-time-dependent completeness or conventional scalar
+                noise-rate overrides are requested.
         """
-        raise NotImplementedError(
-            "LIFE comp_per_intTime requires spectral detection times."
+        if C_b is not None or C_sp is not None or TK is not None:
+            raise NotImplementedError(
+                "LIFE completeness currently supports fixed reference "
+                "conditions without mission-time or scalar noise overrides."
+            )
+
+        statistics = self.get_ppop_detection_statistics(
+            intTimes,
+            TL,
+            sInds,
+            mode,
         )
+
+        return statistics["probability_at_least_one"]
 
     def completeness_update(self, TL, sInds, visits, dt):
         """Require LIFE-specific revisit completeness.

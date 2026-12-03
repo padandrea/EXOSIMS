@@ -207,8 +207,6 @@ class TestLIFECompleteness(unittest.TestCase):
         comp = object.__new__(LIFECompleteness)
 
         calls = [
-            ("target_completeness", (None,)),
-            ("comp_per_intTime", (None,) * 7),
             ("completeness_update", (None,) * 4),
             ("comp_calc", (None,) * 3),
             ("dcomp_dt", (None,) * 7),
@@ -590,6 +588,259 @@ class TestLIFECompleteness(unittest.TestCase):
             statistics["probability_at_least_one"],
             0.75,
         )
+
+    def test_ppop_completeness_interfaces(self):
+        """Expose physical detection statistics through EXOSIMS interfaces."""
+        comp, tl, mode = self.make_ppop_detection_case()
+
+        times = comp.get_ppop_detection_times(tl, 1, mode)
+        seconds = times.to_value(u.s)
+
+        budget = 1.01 * np.max(seconds[np.isfinite(seconds)]) * u.s
+
+        tl.filter_mode = mode
+        tl.int_tmin = (
+            np.repeat(
+                budget.to_value(u.s),
+                tl.nStars,
+            )
+            * u.s
+        )
+
+        statistics = comp.get_ppop_detection_statistics(
+            budget,
+            tl,
+            [0, 1],
+            mode,
+        )
+
+        np.testing.assert_allclose(
+            statistics["expected_detections"],
+            [0.0, 1.0],
+        )
+
+        np.testing.assert_allclose(
+            statistics["probability_at_least_one"],
+            [0.0, 0.75],
+        )
+
+        np.testing.assert_allclose(
+            comp.target_completeness(tl),
+            [0.0, 0.75],
+        )
+
+        actual = comp.comp_per_intTime(
+            budget,
+            tl,
+            [1, 0],
+            None,
+            None,
+            None,
+            mode,
+        )
+
+        np.testing.assert_allclose(actual, [0.75, 0.0])
+
+        budgets = np.array([0.0, budget.to_value(u.s)]) * u.s
+
+        actual = comp.comp_per_intTime(
+            budgets,
+            tl,
+            [1, 1],
+            None,
+            None,
+            None,
+            mode,
+        )
+
+        np.testing.assert_allclose(actual, [0.0, 0.75])
+
+        # Preserve undefined reference completeness rather than inventing
+        # a detection probability for an undefined reference exposure.
+        tl.int_tmin[1] = np.nan * u.s
+
+        actual = comp.target_completeness(tl)
+
+        self.assertEqual(actual[0], 0.0)
+        self.assertTrue(np.isnan(actual[1]))
+
+        actual = comp.comp_per_intTime(
+            budget,
+            tl,
+            [1],
+            None,
+            None,
+            None,
+            mode,
+        )
+
+        np.testing.assert_allclose(actual, [0.75])
+
+    def test_ppop_detection_time_cache(self):
+        """Reuse physical detection times across exposure budgets."""
+        comp, tl, mode = self.make_ppop_detection_case()
+
+        with patch.object(
+            comp,
+            "get_ppop_detection_times",
+            wraps=comp.get_ppop_detection_times,
+        ) as evaluator:
+            first = comp.get_ppop_detection_statistics(
+                1 * u.h,
+                tl,
+                [1, 0],
+                mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 2)
+
+            comp.get_ppop_detection_statistics(
+                10 * u.h,
+                tl,
+                [1, 0],
+                mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 2)
+
+            # Reorder the target catalog while preserving physical
+            # stellar identities and properties.
+            for name in (
+                "Name",
+                "Teff",
+                "radius",
+                "dist",
+                "L",
+                "diameter",
+                "coords",
+            ):
+                setattr(tl, name, getattr(tl, name)[::-1])
+
+            reordered = comp.get_ppop_detection_statistics(
+                1 * u.h,
+                tl,
+                [0, 1],
+                mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 2)
+
+            for name in first:
+                np.testing.assert_array_equal(
+                    reordered[name],
+                    first[name],
+                )
+
+            # Changing the detection threshold requires new times.
+            mode["SNR"] *= 2
+
+            comp.get_ppop_detection_statistics(
+                1 * u.h,
+                tl,
+                [0],
+                mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 3)
+
+            # Explicit invalidation supports changed physical settings.
+            comp.clear_ppop_detection_cache()
+
+            comp.get_ppop_detection_statistics(
+                1 * u.h,
+                tl,
+                [0],
+                mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 4)
+
+            # A distinct observing mode also invalidates cached times.
+            new_mode = dict(mode)
+
+            comp.get_ppop_detection_statistics(
+                1 * u.h,
+                tl,
+                [0],
+                new_mode,
+            )
+
+            self.assertEqual(evaluator.call_count, 5)
+
+    def test_ppop_completeness_input_validation(self):
+        """Reject invalid budgets, target indices and unsupported overrides."""
+        comp, tl, mode = self.make_ppop_detection_case()
+
+        for budget in (
+            -1 * u.s,
+            np.nan * u.s,
+            np.inf * u.s,
+            np.ones((2, 2)) * u.s,
+            np.ones(3) * u.s,
+        ):
+            with self.subTest(budget=budget):
+                with self.assertRaises(ValueError):
+                    comp.get_ppop_detection_statistics(
+                        budget,
+                        tl,
+                        [0, 1],
+                        mode,
+                    )
+
+        for indices in (
+            [-1],
+            [2],
+            [0.5],
+            [True],
+            [[0, 1]],
+        ):
+            with self.subTest(indices=indices):
+                with self.assertRaises(ValueError):
+                    comp.get_ppop_detection_statistics(
+                        1 * u.h,
+                        tl,
+                        indices,
+                        mode,
+                    )
+
+        with self.assertRaises(TypeError):
+            comp.get_ppop_detection_statistics(
+                1.0,
+                tl,
+                [0],
+                mode,
+            )
+
+        for overrides in (
+            {"C_b": 1 / u.s},
+            {"C_sp": 1 / u.s},
+            {"TK": object()},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(
+                    NotImplementedError,
+                    "fixed reference conditions",
+                ):
+                    comp.comp_per_intTime(
+                        1 * u.h,
+                        tl,
+                        [0],
+                        None,
+                        None,
+                        None,
+                        mode,
+                        **overrides,
+                    )
+
+        empty = comp.get_ppop_detection_statistics(
+            1 * u.h,
+            tl,
+            [],
+            mode,
+        )
+
+        self.assertEqual(empty["expected_detections"].shape, (0,))
+        self.assertEqual(empty["probability_at_least_one"].shape, (0,))
 
     def test_ppop_empty_and_unknown_targets(self):
         """Distinguish verified empty systems from unknown target stars."""
