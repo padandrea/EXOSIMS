@@ -209,6 +209,21 @@ class TestLIFEOpticalSystem(unittest.TestCase):
             atol=1e-12,
         )
 
+    def test_derived_working_angles_not_exported(self):
+        """Keep derived working angles out of observing-mode inputs."""
+        optical_system = make_fov_test_optical_system()
+
+        for mode, exported in zip(
+            optical_system.observingModes,
+            optical_system._outspec["observingModes"],
+        ):
+            for name in ("IWA", "OWA"):
+                with self.subTest(parameter=name):
+                    self.assertIn(name, mode)
+                    self.assertIsInstance(mode[name], u.Quantity)
+                    self.assertTrue(mode[name].unit.is_equivalent(u.arcsec))
+                    self.assertNotIn(name, exported)
+
     def test_get_spectral_bins_reference(self):
         """Verify geometric spectral binning at constant resolving power."""
         life = LIFEOpticalSystem.__new__(LIFEOpticalSystem)

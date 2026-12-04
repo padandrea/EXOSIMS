@@ -439,6 +439,12 @@ class LIFEOpticalSystem(OpticalSystem):
                         dat.value if isinstance(dat, u.Quantity) else dat
                     )
 
+            # Working angles are derived from the suppression system,
+            # observing wavelength and instrument field of view.
+            # They are not independent observing-mode inputs.
+            self._outspec["observingModes"][nmode].pop("IWA", None)
+            self._outspec["observingModes"][nmode].pop("OWA", None)
+
             # populate some final mode attributes (computed from the others)
             # define total mode attenution
             mode["attenuation"] = mode["inst"]["optics"] * mode["syst"]["optics"]
