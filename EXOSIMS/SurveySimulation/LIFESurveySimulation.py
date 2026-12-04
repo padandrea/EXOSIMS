@@ -260,6 +260,83 @@ class LIFESurveySimulation(SurveySimulation):
             evaluate_observation=evaluate_observation,
         )
 
+    def revisitFilter(self, sInds, tmpCurrentTimeNorm):
+        """Restrict LIFE scheduling to previously unvisited targets.
+
+        Args:
+            sInds (numpy.ndarray):
+                Candidate target-star indices, shape (n_candidates,).
+            tmpCurrentTimeNorm (astropy.units.Quantity):
+                Normalized mission time in days. Unused for single-visit
+                scheduling.
+
+        Returns:
+            numpy.ndarray:
+                Eligible unvisited target-star indices.
+
+        Notes:
+            LIFE revisit completeness is not yet implemented. Each target
+            may be observed at most once, irrespective of an inherited
+            nVisitsMax value greater than one.
+        """
+        sInds = np.atleast_1d(np.asarray(sInds, dtype=int))
+
+        return sInds[(self.starVisits[sInds] == 0) & (self.nVisitsMax > 0)]
+
+    def choose_next_target(self, old_sInd, sInds, slewTimes, intTimes):
+        """Select the LIFE target with maximum single-visit completeness.
+
+        Args:
+            old_sInd (int or None):
+                Index of the previous target. Unused by the initial
+                single-visit selection policy.
+            sInds (numpy.ndarray):
+                Eligible target-star indices, shape (n_candidates,).
+            slewTimes (astropy.units.Quantity):
+                Slew times for all target stars, in days, shape (n_stars,).
+            intTimes (astropy.units.Quantity):
+                Candidate science integration times in days, shape
+                (n_candidates,), aligned with sInds.
+
+        Returns:
+            tuple:
+                Selected target-star index and its slew time, or
+                (None, None) when no candidates are available.
+
+        Notes:
+            Candidates must already satisfy visibility, visit and
+            observation-time constraints.
+
+            Completeness is evaluated using the independent planning
+            population under fixed reference observing conditions.
+
+            Equal probabilities are resolved deterministically using
+            the smallest target-star index.
+        """
+        sInds = np.atleast_1d(np.asarray(sInds, dtype=int))
+
+        if sInds.size == 0:
+            return None, None
+
+        mode = next(
+            mode for mode in self.OpticalSystem.observingModes if mode["detectionMode"]
+        )
+
+        statistics = self.Completeness.get_ppop_detection_statistics(
+            intTimes,
+            self.TargetList,
+            sInds,
+            mode,
+        )
+
+        probabilities = statistics["probability_at_least_one"]
+
+        best_candidates = sInds[probabilities == np.max(probabilities)]
+
+        sInd = int(np.min(best_candidates))
+
+        return sInd, slewTimes[sInd]
+
     def observation_detection(self, sInd, intTime, mode):
         """Execute a photon-noise-limited LIFE detection observation.
 

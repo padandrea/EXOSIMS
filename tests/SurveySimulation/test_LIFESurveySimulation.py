@@ -1,7 +1,7 @@
 """Tests for the LIFE survey simulation interface."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import astropy.units as u
@@ -216,6 +216,179 @@ class TestLIFESurveySimulation(unittest.TestCase):
     def test_inherits_survey_simulation(self):
         """Check compatibility with the EXOSIMS survey interface."""
         self.assertTrue(issubclass(LIFESurveySimulation, SurveySimulation))
+
+    def test_single_visit_filter(self):
+        """Exclude observed targets regardless of revisit bookkeeping."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        survey.starVisits = np.array([1, 0, 0, 2])
+        survey.nVisitsMax = 5
+        survey.starRevisit = np.array([[0, 1.0], [3, 2.0]])
+
+        candidates = np.array([3, 2, 0, 1])
+
+        eligible = survey.revisitFilter(
+            candidates,
+            10.0 * u.day,
+        )
+
+        np.testing.assert_array_equal(
+            eligible,
+            np.array([2, 1]),
+        )
+
+    def test_single_visit_filter_exhausted(self):
+        """Return no candidates when all targets have been observed."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        survey.starVisits = np.array([1, 1, 1])
+        survey.nVisitsMax = 5
+
+        eligible = survey.revisitFilter(
+            np.array([0, 1, 2]),
+            10.0 * u.day,
+        )
+
+        self.assertEqual(eligible.size, 0)
+
+    def test_single_visit_filter_empty(self):
+        """Preserve an empty candidate set."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        survey.starVisits = np.array([0, 0])
+        survey.nVisitsMax = 5
+
+        eligible = survey.revisitFilter(
+            np.array([], dtype=int),
+            0.0 * u.day,
+        )
+
+        self.assertEqual(eligible.size, 0)
+        self.assertTrue(np.issubdtype(eligible.dtype, np.integer))
+
+    def test_single_visit_filter_zero_visit_limit(self):
+        """Respect a configured maximum of zero observations."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        survey.starVisits = np.array([0, 0])
+        survey.nVisitsMax = 0
+
+        eligible = survey.revisitFilter(
+            np.array([0, 1]),
+            0.0 * u.day,
+        )
+
+        self.assertEqual(eligible.size, 0)
+
+    def test_choose_next_target_independent_completeness(self):
+        """Rank candidates using planning statistics and aligned times."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        mode = {"detectionMode": True}
+
+        survey.OpticalSystem = SimpleNamespace(
+            observingModes=[
+                {"detectionMode": False},
+                mode,
+            ],
+        )
+
+        survey.TargetList = SimpleNamespace(nStars=4)
+
+        statistics = Mock(
+            return_value={
+                "expected_detections": np.array([1.2, 0.8]),
+                "probability_at_least_one": np.array([0.4, 0.7]),
+            }
+        )
+
+        survey.Completeness = SimpleNamespace(
+            get_ppop_detection_statistics=statistics,
+        )
+
+        candidates = np.array([1, 3])
+        int_times = np.array([1.0, 2.0]) * u.day
+        slew_times = np.array([0.0, 0.1, 0.2, 0.3]) * u.day
+
+        sInd, wait_time = survey.choose_next_target(
+            None,
+            candidates,
+            slew_times,
+            int_times,
+        )
+
+        self.assertEqual(sInd, 3)
+
+        self.assertAlmostEqual(
+            wait_time.to_value(u.day),
+            0.3,
+        )
+
+        statistics.assert_called_once()
+
+        args = statistics.call_args.args
+
+        np.testing.assert_array_equal(
+            args[0].to_value(u.day),
+            int_times.to_value(u.day),
+        )
+
+        self.assertIs(args[1], survey.TargetList)
+
+        np.testing.assert_array_equal(
+            args[2],
+            candidates,
+        )
+
+        self.assertIs(args[3], mode)
+
+        self.assertFalse(hasattr(survey, "SimulatedUniverse"))
+
+    def test_choose_next_target_equal_completeness(self):
+        """Resolve equal probabilities independently of candidate order."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        survey.TargetList = SimpleNamespace(nStars=3)
+
+        survey.OpticalSystem = SimpleNamespace(
+            observingModes=[{"detectionMode": True}],
+        )
+
+        survey.Completeness = SimpleNamespace(
+            get_ppop_detection_statistics=Mock(
+                return_value={
+                    "expected_detections": np.array([0.5, 0.5]),
+                    "probability_at_least_one": np.array([0.5, 0.5]),
+                }
+            ),
+        )
+
+        sInd, wait_time = survey.choose_next_target(
+            None,
+            np.array([2, 0]),
+            np.array([0.1, 0.2, 0.3]) * u.day,
+            np.array([1.0, 1.0]) * u.day,
+        )
+
+        self.assertEqual(sInd, 0)
+
+        self.assertAlmostEqual(
+            wait_time.to_value(u.day),
+            0.1,
+        )
+
+    def test_choose_next_target_empty(self):
+        """Return no target without evaluating completeness."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        result = survey.choose_next_target(
+            None,
+            np.array([], dtype=int),
+            np.array([]) * u.day,
+            np.array([]) * u.day,
+        )
+
+        self.assertEqual(result, (None, None))
 
     def test_life_sky_grid(self):
         """Check sky-grid dimensions and total solid angle."""
