@@ -127,6 +127,13 @@ class LIFETargetList(TargetList):
                     "or characterization filtering."
                 )
 
+        # Let the parent construct the binary filter when its explicit
+        # configuration duplicates the filterBinaries setting.
+        if not args and filters.get("binary_filter") == {
+            "enabled": bool(specs.get("filterBinaries", True))
+        }:
+            filters.pop("binary_filter")
+
         self._catalog_only = bool(catalog_only)
 
         try:

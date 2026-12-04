@@ -725,6 +725,59 @@ class TestLIFETargetList(unittest.TestCase):
                 }
             )
 
+    def test_redundant_binary_filter_configuration(self):
+        """Preserve binary filtering without redundant configuration."""
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                filters = {
+                    "binary_filter": {"enabled": enabled},
+                }
+
+                with patch.object(
+                    TargetList,
+                    "__init__",
+                    return_value=None,
+                ) as parent:
+                    LIFETargetList(
+                        filterBinaries=enabled,
+                        optional_filters=filters,
+                    )
+
+                forwarded = parent.call_args.kwargs
+
+                self.assertEqual(
+                    forwarded["filterBinaries"],
+                    enabled,
+                )
+
+                self.assertNotIn(
+                    "binary_filter",
+                    forwarded["optional_filters"],
+                )
+
+                self.assertEqual(
+                    filters,
+                    {"binary_filter": {"enabled": enabled}},
+                )
+
+        # Preserve explicit configurations that differ from filterBinaries.
+        with patch.object(
+            TargetList,
+            "__init__",
+            return_value=None,
+        ) as parent:
+            LIFETargetList(
+                filterBinaries=False,
+                optional_filters={
+                    "binary_filter": {"enabled": True},
+                },
+            )
+
+        self.assertEqual(
+            parent.call_args.kwargs["optional_filters"]["binary_filter"],
+            {"enabled": True},
+        )
+
     def test_life_allows_completeness_filter(self):
         """Permit explicit population-based completeness filtering."""
         with patch.object(TargetList, "__init__", return_value=None) as parent:
