@@ -25,6 +25,8 @@ from EXOSIMS.SurveySimulation.LIFESurveySimulation import (
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import (
     LIFEZodiacalLight,
 )
+from copy import deepcopy
+from tests.TestSupport.LIFE import make_full_life_mission_specs
 
 
 def make_survey():
@@ -2147,6 +2149,665 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 analytic[key].value,
                 numerical[key].value,
             )
+
+
+class TestLIFESurveySimulationIntegration(unittest.TestCase):
+    """Validate full physical LIFE module integration."""
+
+    def test_full_life_survey_simulation_initialization(self):
+        """Initialize LIFE survey modules through the inherited constructor."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        obs = survey.Observatory
+        tk = survey.TimeKeeping
+        osys = survey.OpticalSystem
+
+        # Verify module identity and independent planning population.
+        self.assertIsInstance(su, LIFESimulatedUniverse)
+        self.assertIsInstance(tl, LIFETargetList)
+        self.assertIsInstance(obs, LIFEObservatory)
+        self.assertIsInstance(osys, LIFEOpticalSystem)
+
+        self.assertIs(tl, su.TargetList)
+        self.assertIs(osys, tl.OpticalSystem)
+        self.assertIs(survey.ZodiacalLight, tl.ZodiacalLight)
+        self.assertIs(survey.Completeness, tl.Completeness)
+        self.assertIs(survey.PlanetPopulation, su.PlanetPopulation)
+        self.assertIsNot(
+            survey.Completeness.PlanetPopulation,
+            survey.PlanetPopulation,
+        )
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 2)
+
+        # Verify mission time and ephemeris initialization.
+        self.assertTrue(obs.havejplephem)
+        self.assertTrue(obs.has_earth_pos_interp)
+        self.assertEqual(tk.currentTimeNorm, 0.0 * u.day)
+
+        self.assertAlmostEqual(
+            (tk.missionFinishAbs - tk.missionStart).to_value(u.day),
+            10.0,
+        )
+
+        # Verify inherited visibility-map initialization.
+        mode = tl.filter_mode
+        system = mode["syst"]["name"]
+
+        self.assertEqual(survey.koTimes.size, 10)
+
+        visibility = survey.koMaps[system]
+
+        self.assertEqual(visibility.shape, (tl.nStars, 10))
+        self.assertEqual(visibility.dtype, np.dtype(bool))
+
+        # Verify conventional zodiacal-map interface compatibility.
+        fz_map = survey.ZodiacalLight.fZMap[system]
+
+        self.assertEqual(fz_map.shape, visibility.shape)
+        self.assertTrue(np.all(np.isfinite(fz_map)))
+        self.assertTrue(np.all(fz_map >= 0))
+
+        # The current LIFE rate provider uses fixed reference conditions.
+        # These are not yet mission-time-optimized integration times.
+        self.assertEqual(
+            survey.intTimesIntTimeFilter.shape,
+            (tl.nStars,),
+        )
+
+        expected_times = (
+            osys.calc_intTime(
+                tl,
+                np.arange(tl.nStars),
+                None,
+                None,
+                tl.int_dMag,
+                tl.int_WA,
+                mode,
+                TK=tk,
+            )
+            * mode["timeMultiplier"]
+        )
+
+        np.testing.assert_allclose(
+            survey.intTimesIntTimeFilter.to_value(u.day),
+            expected_times.to_value(u.day),
+            rtol=1e-12,
+        )
+
+        # Verify initial mission bookkeeping.
+        self.assertEqual(survey.DRM, [])
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.zeros(tl.nStars, dtype=int),
+        )
+
+        np.testing.assert_array_equal(
+            survey.fullSpectra,
+            np.zeros(su.nPlans, dtype=int),
+        )
+
+        np.testing.assert_array_equal(
+            survey.partialSpectra,
+            np.zeros(su.nPlans, dtype=int),
+        )
+
+    def test_full_life_mission_local_zodi_coordinates(self):
+        """Evaluate time-dependent coordinates using actual mission modules."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            seed=42,
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        obs = survey.Observatory
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        zl = survey.ZodiacalLight
+
+        initial_time = tk.currentTimeNorm.copy()
+
+        times = tk.missionStart + np.array([0.5, 5.5]) * u.day
+
+        wavelengths = np.array([6.0, 10.0, 15.0]) * u.um
+
+        longitude_changes = []
+
+        for sInd in range(tl.nStars):
+            longitudes = []
+
+            for time in times:
+                with self.subTest(target=sInd, time=time.mjd):
+                    longitude, latitude = zl.get_life_local_zodi_coordinates(
+                        obs,
+                        tl,
+                        sInd,
+                        time,
+                    )
+
+                    self.assertTrue(np.isfinite(longitude.value))
+                    self.assertTrue(np.isfinite(latitude.value))
+
+                    self.assertGreaterEqual(
+                        longitude,
+                        -180.0 * u.deg,
+                    )
+
+                    self.assertLess(longitude, 180.0 * u.deg)
+
+                    self.assertLessEqual(
+                        abs(latitude),
+                        90.0 * u.deg,
+                    )
+
+                    longitudes.append(longitude.to_value(u.deg))
+
+                    for model in ("mennesson", "darwinsim"):
+                        with self.subTest(model=model):
+                            radiance = zl.get_local_zodi_spectral_radiance(
+                                wavelengths,
+                                longitude,
+                                latitude,
+                                model=model,
+                            )
+
+                            self.assertEqual(radiance.shape, (3,))
+                            self.assertTrue(np.all(np.isfinite(radiance.value)))
+                            self.assertTrue(np.all(radiance.value > 0))
+
+            longitude_changes.append((longitudes[1] - longitudes[0] + 180) % 360 - 180)
+
+        # The relative observing geometry changes during the mission.
+        self.assertTrue(np.any(np.abs(longitude_changes) > 0.01))
+
+        # Calculating geometry must not advance mission time.
+        self.assertEqual(tk.currentTimeNorm, initial_time)
+        self.assertEqual(survey.DRM, [])
+
+    def test_full_life_empty_system_observation(self):
+        """Observe an empty planetary system without inventing properties."""
+        specs = make_full_life_mission_specs(
+            self,
+            empty_mission_star="STAR_B",
+        )
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            seed=42,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        obs = survey.Observatory
+
+        mode = tl.filter_mode
+
+        self.assertEqual(tl.nStars, 2)
+        self.assertEqual(su.nPlans, 1)
+
+        sInd = int(np.flatnonzero(tl.Name == "STAR_B")[0])
+
+        self.assertEqual(
+            np.count_nonzero(su.plan2star == sInd),
+            0,
+        )
+
+        initial_positions = su.r.copy()
+        initial_propag_times = survey.propagTimes.copy()
+        initial_time = tk.currentTimeNorm.copy()
+        initial_obs_time = tk.exoplanetObsTime.copy()
+        initial_absolute_time = tk.currentTimeAbs.copy()
+
+        duration = 1.0 * u.day
+
+        expected_allocation = (
+            duration * mode["timeMultiplier"]
+            + obs.settlingTime
+            + mode["syst"]["ohTime"]
+        )
+
+        # An empty system must not invoke planetary photon-rate
+        # calculations.
+        with patch.object(
+            survey,
+            "get_life_target_detection_metrics",
+            side_effect=AssertionError("Unexpected planetary detection calculation."),
+        ) as metrics:
+            (
+                detected,
+                fZ,
+                JEZ,
+                system_params,
+                snr,
+                false_alarm,
+            ) = survey.observation_detection(
+                sInd,
+                duration,
+                mode,
+            )
+
+        metrics.assert_not_called()
+
+        # Mission time is consumed despite the absence of planets.
+        self.assertAlmostEqual(
+            (tk.currentTimeNorm - initial_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.exoplanetObsTime - initial_obs_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.currentTimeAbs - initial_absolute_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+            places=9,
+        )
+
+        # Empty per-planet outputs preserve their types and units.
+        self.assertEqual(detected.shape, (0,))
+        self.assertTrue(np.issubdtype(detected.dtype, np.integer))
+
+        self.assertEqual(snr.shape, (0,))
+        self.assertEqual(JEZ.shape, (0,))
+        self.assertTrue(JEZ.unit.is_equivalent(survey.JEZ_unit))
+
+        self.assertFalse(false_alarm)
+
+        # The local zodiacal foreground is still present.
+        self.assertTrue(fZ.unit.is_equivalent(survey.fZ_unit))
+        self.assertTrue(np.isfinite(fZ.value))
+        self.assertGreater(fZ.value, 0)
+
+        for key in ("d", "phi", "dMag", "WA"):
+            with self.subTest(parameter=key):
+                self.assertEqual(system_params[key].shape, (0,))
+
+        # The detection record must remain compatible with EXOSIMS.
+        for column in range(4):
+            with self.subTest(column=column):
+                self.assertEqual(
+                    survey.lastDetected[sInd, column].shape,
+                    (0,),
+                )
+
+        # No planetary systems should have been propagated.
+        np.testing.assert_array_equal(
+            su.r.to_value(u.AU),
+            initial_positions.to_value(u.AU),
+        )
+
+        np.testing.assert_array_equal(
+            survey.propagTimes.to_value(u.day),
+            initial_propag_times.to_value(u.day),
+        )
+
+        self.assertEqual(survey.DRM, [])
+
+    def test_full_life_observation_detection(self):
+        """Execute a physical observation and allocate mission time."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            seed=42,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+        obs = survey.Observatory
+
+        mode = tl.filter_mode
+
+        sInd = 0
+        duration = 1.0 * u.day
+
+        pInds = np.flatnonzero(su.plan2star == sInd)
+        other_indices = np.flatnonzero(su.plan2star != sInd)
+
+        initial_positions = su.r.copy()
+        initial_time = tk.currentTimeNorm.copy()
+        initial_absolute_time = tk.currentTimeAbs.copy()
+        initial_obs_time = tk.exoplanetObsTime.copy()
+
+        overhead = obs.settlingTime + mode["syst"]["ohTime"]
+
+        expected_allocation = duration * mode["timeMultiplier"] + overhead
+
+        (
+            detected,
+            fZ,
+            JEZ,
+            system_params,
+            snr,
+            false_alarm,
+        ) = survey.observation_detection(
+            sInd,
+            duration,
+            mode,
+        )
+
+        # Verify mission-time and observing-budget advancement.
+        self.assertAlmostEqual(
+            (tk.currentTimeNorm - initial_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        self.assertAlmostEqual(
+            (tk.currentTimeAbs - initial_absolute_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+            places=9,
+        )
+
+        self.assertAlmostEqual(
+            (tk.exoplanetObsTime - initial_obs_time).to_value(u.day),
+            expected_allocation.to_value(u.day),
+        )
+
+        expected_last_midpoint = (
+            initial_time + overhead + duration - duration / (2.0 * survey.ntFlux)
+        )
+
+        self.assertAlmostEqual(
+            survey.propagTimes[sInd].to_value(u.day),
+            expected_last_midpoint.to_value(u.day),
+        )
+
+        # Verify physical detection results.
+        self.assertEqual(snr.shape, (pInds.size,))
+        self.assertTrue(np.all(np.isfinite(snr)))
+        self.assertTrue(np.all(snr > 0))
+
+        np.testing.assert_array_equal(
+            detected,
+            (snr >= mode["SNR"]).astype(int),
+        )
+
+        self.assertFalse(false_alarm)
+
+        # Verify conventional diagnostic units and values.
+        self.assertTrue(fZ.unit.is_equivalent(survey.fZ_unit))
+        self.assertTrue(np.isfinite(fZ.value))
+        self.assertGreater(fZ.value, 0)
+
+        self.assertTrue(JEZ.unit.is_equivalent(survey.JEZ_unit))
+
+        expected_jez = (su.nEZ[pInds] * tl.JEZ0[mode["hex"]][sInd]).to(survey.JEZ_unit)
+
+        np.testing.assert_allclose(
+            JEZ.to_value(survey.JEZ_unit),
+            expected_jez.value,
+            rtol=1e-12,
+        )
+
+        self.assertEqual(
+            system_params["WA"].shape,
+            (pInds.size,),
+        )
+
+        self.assertTrue(np.all(np.isnan(system_params["dMag"])))
+
+        # Verify the inherited detection-record structure.
+        np.testing.assert_array_equal(
+            survey.lastDetected[sInd, 0],
+            detected == 1,
+        )
+
+        np.testing.assert_allclose(
+            survey.lastDetected[sInd, 3],
+            system_params["WA"].to_value(u.arcsec),
+        )
+
+        # Only the observed planetary system is propagated.
+        self.assertFalse(
+            np.allclose(
+                su.r[pInds].to_value(u.AU),
+                initial_positions[pInds].to_value(u.AU),
+            )
+        )
+
+        np.testing.assert_array_equal(
+            su.r[other_indices].to_value(u.AU),
+            initial_positions[other_indices].to_value(u.AU),
+        )
+
+        # Failed time allocation must not propagate planets.
+        previous_time = tk.currentTimeNorm.copy()
+        previous_obs_time = tk.exoplanetObsTime.copy()
+        previous_positions = su.r.copy()
+        previous_propag_times = survey.propagTimes.copy()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Could not allocate",
+        ):
+            survey.observation_detection(
+                sInd,
+                100.0 * u.day,
+                mode,
+            )
+
+        self.assertEqual(tk.currentTimeNorm, previous_time)
+        self.assertEqual(tk.exoplanetObsTime, previous_obs_time)
+
+        np.testing.assert_array_equal(
+            su.r.to_value(u.AU),
+            previous_positions.to_value(u.AU),
+        )
+
+        np.testing.assert_array_equal(
+            survey.propagTimes.to_value(u.day),
+            previous_propag_times.to_value(u.day),
+        )
+
+        # DRM entries are created by the outer survey loop.
+        self.assertEqual(survey.DRM, [])
+
+    def test_full_life_temporal_detection_metrics(self):
+        """Integrate physical LIFE sensitivity over evolving geometry."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            ntFlux=4,
+            seed=42,
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        su = survey.SimulatedUniverse
+        tl = survey.TargetList
+        tk = survey.TimeKeeping
+
+        mode = tl.filter_mode
+
+        sInd = 0
+
+        pInds = np.flatnonzero(su.plan2star == sInd)
+        other_indices = np.flatnonzero(su.plan2star != sInd)
+
+        initial_positions = su.r.copy()
+        initial_propag_times = survey.propagTimes.copy()
+        initial_time = tk.currentTimeNorm.copy()
+        initial_obs_time = tk.exoplanetObsTime.copy()
+
+        exposure_start = 1.0 * u.day
+        duration = 4.0 * u.day
+
+        context = tl.life_reference_context(
+            tl,
+            sInd,
+            None,
+            None,
+            mode,
+            tk,
+        )
+
+        rotation_angles = (
+            np.asarray(specs["life_reference_observation"]["rotation_angles_deg"])
+            * u.deg
+        )
+
+        original_metrics = survey.get_life_target_detection_metrics
+
+        evaluated_snr = []
+        evaluated_times = []
+
+        def record_metrics(**inputs):
+            """Record physical interval results without replacing physics."""
+            result = original_metrics(**inputs)
+
+            evaluated_snr.append(result["snr"].copy())
+            evaluated_times.append(survey.propagTimes[sInd].copy())
+
+            self.assertEqual(
+                inputs["integration_time"],
+                1.0 * u.day,
+            )
+
+            return result
+
+        with patch.object(
+            survey,
+            "get_life_target_detection_metrics",
+            side_effect=record_metrics,
+        ) as metrics:
+            result = survey.get_life_temporal_detection_metrics(
+                sInd,
+                duration,
+                mode,
+                exposure_start=exposure_start,
+                rotation_angles=rotation_angles,
+                sky_positions=context["sky_positions"],
+                pixel_solid_angles=context["pixel_solid_angles"],
+                detector_pixels_per_output=context["detector_pixels_per_output"],
+                rotation_fractions=context["rotation_fractions"],
+            )
+
+        self.assertEqual(metrics.call_count, 4)
+
+        np.testing.assert_array_equal(
+            result["planet_indices"],
+            pInds,
+        )
+
+        expected_midpoints = np.array([1.5, 2.5, 3.5, 4.5])
+
+        np.testing.assert_allclose(
+            result["midpoint_times"].to_value(u.day),
+            expected_midpoints,
+        )
+
+        np.testing.assert_allclose(
+            u.Quantity(evaluated_times).to_value(u.day),
+            expected_midpoints,
+        )
+
+        self.assertEqual(
+            result["interval_snr"].shape,
+            (4, pInds.size),
+        )
+
+        self.assertTrue(np.all(np.isfinite(result["interval_snr"])))
+
+        self.assertTrue(np.all(result["snr"] > 0))
+
+        np.testing.assert_allclose(
+            result["snr"],
+            np.linalg.norm(np.asarray(evaluated_snr), axis=0),
+            rtol=1e-12,
+        )
+
+        # The observing geometry must evolve during the exposure.
+        longitudes = result["local_zodi_longitudes"].to_value(u.deg)
+
+        longitude_change = (longitudes[-1] - longitudes[0] + 180) % 360 - 180
+
+        self.assertGreater(abs(longitude_change), 0.01)
+
+        # Only the observed planetary system is propagated.
+        self.assertFalse(
+            np.allclose(
+                su.r[pInds].to_value(u.AU),
+                initial_positions[pInds].to_value(u.AU),
+            )
+        )
+
+        np.testing.assert_array_equal(
+            su.r[other_indices].to_value(u.AU),
+            initial_positions[other_indices].to_value(u.AU),
+        )
+
+        self.assertEqual(
+            survey.propagTimes[sInd],
+            4.5 * u.day,
+        )
+
+        other_stars = np.arange(tl.nStars) != sInd
+
+        np.testing.assert_array_equal(
+            survey.propagTimes[other_stars].to_value(u.day),
+            initial_propag_times[other_stars].to_value(u.day),
+        )
+
+        # Temporal calculation does not allocate mission time.
+        self.assertEqual(tk.currentTimeNorm, initial_time)
+        self.assertEqual(tk.exoplanetObsTime, initial_obs_time)
+        self.assertEqual(survey.DRM, [])
 
 
 if __name__ == "__main__":
