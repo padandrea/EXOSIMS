@@ -16,6 +16,7 @@ from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.Completeness import Completeness
 from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
 from EXOSIMS.ZodiacalLight.LIFEZodiacalLight import LIFEZodiacalLight
+from tests.TestSupport.LIFE import make_life_completeness_case
 
 
 class TestLIFECompleteness(unittest.TestCase):
@@ -34,6 +35,29 @@ class TestLIFECompleteness(unittest.TestCase):
             )
             * u.h
         )
+
+    def test_physical_completeness_contract(self):
+        """Validate completeness with a fully initialized LIFE target list."""
+        comp, tl = make_life_completeness_case(self)
+
+        nominal = comp.target_completeness(tl)
+
+        self.assertEqual(nominal.shape, (tl.nStars,))
+        self.assertTrue(np.all((nominal >= 0) & (nominal <= 1)))
+
+        for budget in (1 * u.day, np.ones(tl.nStars) * u.day):
+            actual = comp.comp_per_intTime(
+                budget,
+                tl,
+                np.arange(tl.nStars),
+                None,
+                None,
+                None,
+                tl.filter_mode,
+            )
+
+            self.assertEqual(actual.shape, (tl.nStars,))
+            self.assertTrue(np.all((actual >= 0) & (actual <= 1)))
 
     def test_exosims_inheritance(self):
         """Use the standard EXOSIMS Completeness module type."""
