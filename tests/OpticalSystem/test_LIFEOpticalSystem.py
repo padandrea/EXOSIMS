@@ -7,7 +7,9 @@ import numpy as np
 import astropy.units as u
 
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
+from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
 from tests.TestSupport.Info import resource_path
+from tests.TestSupport.LIFE import make_full_life_mission_specs
 from EXOSIMS.ZodiacalLight.Mennesson import Mennesson
 
 
@@ -66,6 +68,112 @@ def make_fov_test_optical_system():
 
 class TestLIFEOpticalSystem(unittest.TestCase):
     """LIFE optical-system physics and EXOSIMS integration tests."""
+
+    def test_physical_exosims_optical_interfaces(self):
+        """Validate standard optical interfaces with physical LIFE spectra."""
+        tl = LIFETargetList(**make_full_life_mission_specs(self))
+        life = tl.OpticalSystem
+
+        mode = tl.filter_mode
+        indices = np.arange(tl.nStars)
+        dmag = np.full(tl.nStars, 20.0)
+
+        args = (
+            tl,
+            indices,
+            None,
+            None,
+            dmag,
+            tl.int_WA,
+            mode,
+        )
+
+        # Count-rate interface.
+        cp, cb, csp = life.Cp_Cb_Csp(*args)
+
+        self.assertEqual(cp.shape, (tl.nStars,))
+        self.assertEqual(cb.shape, cp.shape)
+        self.assertEqual(csp.shape, cp.shape)
+
+        self.assertTrue(np.all(cp > 0 / u.s))
+        self.assertTrue(np.all(cb > 0 / u.s))
+        self.assertTrue(np.all(csp == 0 / u.s))
+
+        # Integration-time interface.
+        times = life.calc_intTime(*args)
+
+        self.assertEqual(times.shape, (tl.nStars,))
+        self.assertTrue(times.unit.is_equivalent(u.s))
+        self.assertTrue(np.all(np.isfinite(times.value)))
+        self.assertTrue(np.all(times > 0 * u.s))
+
+        # Fainter planets must require longer integration.
+        faint_times = life.calc_intTime(
+            tl,
+            indices,
+            None,
+            None,
+            dmag + 1.0,
+            tl.int_WA,
+            mode,
+        )
+
+        self.assertTrue(np.all(np.isfinite(faint_times.value)))
+        self.assertTrue(np.all(faint_times > times))
+
+        # Effective scalar rates must reproduce spectral SNR.
+        snr = (cp * np.sqrt(times / cb)).decompose().value
+
+        np.testing.assert_allclose(
+            snr,
+            mode["SNR"],
+            rtol=1e-6,
+        )
+
+        # Recover the original thermal contrast.
+        recovered = life.calc_dMag_per_intTime(
+            times,
+            tl,
+            indices,
+            None,
+            None,
+            tl.int_WA,
+            mode,
+        )
+
+        np.testing.assert_allclose(
+            recovered,
+            dmag,
+            atol=1e-6,
+            rtol=0,
+        )
+
+        # Longer integration must permit fainter detections.
+        derivative = life.ddMag_dt(
+            times,
+            tl,
+            indices,
+            None,
+            None,
+            tl.int_WA,
+            mode,
+        )
+
+        self.assertEqual(derivative.shape, (tl.nStars,))
+        self.assertTrue(derivative.unit.is_equivalent(1 / u.s))
+        self.assertTrue(np.all(np.isfinite(derivative.value)))
+        self.assertTrue(np.all(derivative.value > 0))
+
+        # Conventional finite saturation dMag is unsupported.
+        with self.assertRaises(NotImplementedError):
+            life.calc_saturation_dMag(
+                tl,
+                indices,
+                None,
+                None,
+                tl.int_WA,
+                mode,
+            )
 
     def test_total_collecting_area(self):
         """Verify the combined area of four equal collectors."""
