@@ -212,3 +212,12 @@ def make_full_life_mission_specs(test_case, empty_mission_star=None):
     )
 
     return specs
+
+
+def make_life_completeness_case(test_case):
+    """Construct a physical target list and its planning completeness module."""
+    from EXOSIMS.TargetList.LIFETargetList import LIFETargetList
+
+    tl = LIFETargetList(**make_full_life_mission_specs(test_case))
+
+    return tl.Completeness, tl

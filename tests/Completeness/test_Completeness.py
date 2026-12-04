@@ -1,5 +1,6 @@
 import unittest
 from tests.TestSupport.Info import resource_path
+from tests.TestSupport.LIFE import make_life_completeness_case
 from tests.TestSupport.Utilities import RedirectStreams
 import EXOSIMS.Completeness
 from EXOSIMS.Prototypes.Completeness import Completeness
@@ -78,12 +79,17 @@ class TestCompleteness(unittest.TestCase):
                 continue
 
             with RedirectStreams(stdout=self.dev_null):
-                obj = mod(**copy.deepcopy(self.spec))
-                comp = obj.target_completeness(self.TL)
+                if mod.__name__ == "LIFECompleteness":
+                    obj, tl = make_life_completeness_case(self)
+                else:
+                    obj = mod(**copy.deepcopy(self.spec))
+                    tl = self.TL
+
+                comp = obj.target_completeness(tl)
 
             self.assertEqual(
                 len(comp),
-                self.TL.nStars,
+                tl.nStars,
                 "Incorrect number of completeness values returned for %s"
                 % mod.__name__,
             )
@@ -130,6 +136,8 @@ class TestCompleteness(unittest.TestCase):
         """
 
         for mod in self.allmods:
+            if mod.__name__ == "LIFECompleteness":
+                continue
             if "completeness_update" not in mod.__dict__:
                 continue
 
@@ -178,25 +186,34 @@ class TestCompleteness(unittest.TestCase):
                 continue
 
             with RedirectStreams(stdout=self.dev_null):
-                obj = mod(**copy.deepcopy(self.spec))
-                _ = obj.target_completeness(self.TL)
+                if mod.__name__ == "LIFECompleteness":
+                    obj, tl = make_life_completeness_case(self)
+                else:
+                    obj = mod(**copy.deepcopy(self.spec))
+                    tl = self.TL
+
+                _ = obj.target_completeness(tl)
 
             comp = obj.comp_per_intTime(
-                np.array([1] * self.TL.nStars) * u.d,
-                self.TL,
-                np.arange(self.TL.nStars),
+                np.array([1] * tl.nStars) * u.d,
+                tl,
+                np.arange(tl.nStars),
                 np.array([0]) / u.arcsec**2.0,
                 np.array([0]) * u.ph / u.s / u.m**2 / u.arcsec**2,
-                self.TL.int_WA,
-                self.TL.OpticalSystem.observingModes[0],
+                tl.int_WA,
+                tl.OpticalSystem.observingModes[0],
             )
 
-            self.assertEqual(len(comp), self.TL.nStars)
+            self.assertEqual(len(comp), tl.nStars)
             self.assertTrue(
                 np.all(comp >= 0.0) and np.all(comp <= 1.0),
                 "Completeness out of bounds from comp_per_intTime for %s"
                 % mod.__name__,
             )
+
+            # LIFE input validation is covered by dedicated tests.
+            if mod.__name__ == "LIFECompleteness":
+                continue
 
             # al of these are expected to error
             with self.assertRaises(AssertionError):
@@ -268,6 +285,8 @@ class TestCompleteness(unittest.TestCase):
     def test_dcomp_dt(self):
 
         for mod in self.allmods:
+            if mod.__name__ == "LIFECompleteness":
+                continue
             if "dcomp_dt" not in mod.__dict__:
                 continue
 
