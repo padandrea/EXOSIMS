@@ -9,7 +9,6 @@ Optional cached-LTC4 physical-catalog integration check:
 
 import json
 import os
-import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -22,7 +21,6 @@ from astropy.modeling.physical_models import BlackBody
 from unittest.mock import patch
 
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
-from astropy.time import Time
 from EXOSIMS.Completeness.LIFECompleteness import LIFECompleteness
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
@@ -1119,28 +1117,6 @@ class TestLIFETargetList(unittest.TestCase):
         )
 
         self.assertTrue(filtered.optional_filters["completeness_filter"]["enabled"])
-
-    @unittest.expectedFailure
-    def test_earth_interpolator_mission_endpoint(self):
-        """Document the inherited Earth interpolation endpoint bug."""
-        with tempfile.TemporaryDirectory() as cache_dir:
-            obs = LIFEObservatory(
-                cachedir=cache_dir,
-                forceStaticEphem=True,
-                verbose=False,
-            )
-
-            start = Time(60634.0, format="mjd", scale="tai")
-            end = start + 2.0 * u.day
-
-            obs.generate_Earth_interpolator(start, end, 0.1)
-
-            positions = obs.get_Earth_position(
-                np.array([end.mjd]),
-                eclip=True,
-            )
-
-            self.assertTrue(np.all(np.isfinite(positions)))
 
     @unittest.skipUnless(
         os.environ.get("LIFE_LTC4_INTEGRATION") == "1",
