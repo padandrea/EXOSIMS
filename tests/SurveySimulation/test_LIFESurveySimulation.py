@@ -11,6 +11,7 @@ from astropy.time import Time
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
 from EXOSIMS.Prototypes.SurveySimulation import SurveySimulation
+from EXOSIMS.Prototypes.TimeKeeping import TimeKeeping
 from EXOSIMS.PlanetPhysicalModel.LIFEPlanetPhysicalModel import (
     LIFEPlanetPhysicalModel,
 )
@@ -635,6 +636,214 @@ class TestLIFESurveySimulation(unittest.TestCase):
             survey.starVisits,
             np.zeros(4, dtype=int),
         )
+
+    def _make_life_mission_loop(self):
+        """Construct a mission loop with real time allocation."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.TargetList.Name = np.array(["STAR_A", "STAR_B", "STAR_C", "STAR_D"])
+
+        survey.intTimeFilterInds = np.array([0, 1])
+
+        survey.SimulatedUniverse = SimpleNamespace(
+            plan2star=np.array([0]),
+        )
+
+        survey.TimeKeeping = TimeKeeping(
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            verbose=False,
+        )
+
+        survey.fZ_unit = 1 / u.arcsec**2
+        survey.JEZ_unit = u.ph / u.s / u.m**2 / u.arcsec**2
+
+        survey.DRM = []
+        survey.logger = Mock()
+        survey.vprint = Mock()
+
+        survey.observation_characterization = Mock(
+            side_effect=AssertionError("Characterization must not be executed."),
+        )
+
+        survey.scheduleRevisit = Mock(
+            side_effect=AssertionError("Revisit scheduling must not be executed."),
+        )
+
+        def observe(sInd, intTime, mode):
+            """Return controlled detection outputs after allocating time."""
+            duration = (
+                intTime * mode["timeMultiplier"]
+                + survey.Observatory.settlingTime
+                + mode["syst"]["ohTime"]
+            )
+
+            self.assertTrue(survey.TimeKeeping.allocate_time(duration, True))
+
+            n_planets = np.count_nonzero(survey.SimulatedUniverse.plan2star == sInd)
+
+            return (
+                np.ones(n_planets, dtype=int),
+                2.0 * survey.fZ_unit,
+                np.ones(n_planets) * survey.JEZ_unit,
+                {
+                    "WA": np.full(n_planets, 0.1) * u.arcsec,
+                    "dMag": np.full(n_planets, 20.0),
+                },
+                np.full(n_planets, 7.0),
+                False,
+            )
+
+        survey.observation_detection = Mock(side_effect=observe)
+
+        return survey, mode
+
+    def test_run_sim_detection_only(self):
+        """Execute populated and empty target observations."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.run_sim()
+
+        self.assertEqual(len(survey.DRM), 2)
+
+        empty, populated = survey.DRM
+
+        self.assertEqual(empty["star_ind"], 1)
+        self.assertEqual(populated["star_ind"], 0)
+
+        self.assertEqual(empty["star_name"], "STAR_B")
+        self.assertEqual(populated["star_name"], "STAR_A")
+
+        self.assertEqual(empty["ObsNum"], 1)
+        self.assertEqual(populated["ObsNum"], 2)
+
+        self.assertEqual(empty["OB_nb"], 0)
+        self.assertEqual(populated["OB_nb"], 0)
+
+        self.assertEqual(empty["det_time"], 2.0 * u.day)
+        self.assertEqual(populated["det_time"], 1.0 * u.day)
+
+        self.assertEqual(empty["plan_inds"].size, 0)
+        self.assertEqual(empty["det_status"].size, 0)
+        self.assertEqual(empty["det_SNR"].size, 0)
+        self.assertEqual(empty["det_JEZ"].size, 0)
+
+        np.testing.assert_array_equal(
+            populated["plan_inds"],
+            np.array([0]),
+        )
+
+        np.testing.assert_array_equal(
+            populated["det_status"],
+            np.array([1]),
+        )
+
+        np.testing.assert_array_equal(
+            populated["det_SNR"],
+            np.array([7.0]),
+        )
+
+        for record in survey.DRM:
+            self.assertEqual(record["char_time"], 0.0 * u.day)
+            self.assertEqual(record["char_params"], {})
+            self.assertIsNone(record["char_mode"])
+            self.assertEqual(record["FA_det_status"], 0)
+
+            np.testing.assert_array_equal(
+                record["char_status"],
+                np.zeros(record["plan_inds"].size, dtype=int),
+            )
+
+            self.assertNotIn("inst", record["det_mode"])
+            self.assertNotIn("syst", record["det_mode"])
+
+        survey.observation_characterization.assert_not_called()
+        survey.scheduleRevisit.assert_not_called()
+
+        self.assertEqual(
+            survey.observation_detection.call_count,
+            2,
+        )
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.array([1, 1, 0, 0]),
+        )
+
+        self.assertAlmostEqual(
+            empty["arrival_time"].to_value(u.day),
+            0.0,
+        )
+
+        self.assertAlmostEqual(
+            populated["arrival_time"].to_value(u.day),
+            3.3,
+        )
+
+        self.assertAlmostEqual(
+            empty["exoplanetObsTime"].to_value(u.day),
+            3.3,
+        )
+
+        self.assertAlmostEqual(
+            populated["exoplanetObsTime"].to_value(u.day),
+            5.1,
+        )
+
+        self.assertAlmostEqual(
+            survey.TimeKeeping.currentTimeNorm.to_value(u.day),
+            5.1,
+        )
+
+        self.assertAlmostEqual(
+            survey.TimeKeeping.exoplanetObsTime.to_value(u.day),
+            5.1,
+        )
+
+    def test_run_sim_no_eligible_targets(self):
+        """Terminate without allocating time when targets are exhausted."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.starVisits[:] = 1
+
+        survey.run_sim()
+
+        self.assertEqual(survey.DRM, [])
+
+        self.assertEqual(
+            survey.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        survey.observation_detection.assert_not_called()
+        survey.observation_characterization.assert_not_called()
+        survey.scheduleRevisit.assert_not_called()
+
+    def test_run_sim_resources_exhausted(self):
+        """Do not select targets after mission resources are exhausted."""
+        survey, mode = self._make_life_mission_loop()
+
+        tk = survey.TimeKeeping
+
+        self.assertTrue(
+            tk.allocate_time(
+                tk.missionLife.to(u.day),
+                True,
+            )
+        )
+
+        with patch.object(
+            survey,
+            "next_target",
+            wraps=survey.next_target,
+        ) as select_target:
+            survey.run_sim()
+
+        select_target.assert_not_called()
+
+        self.assertEqual(survey.DRM, [])
+        survey.observation_detection.assert_not_called()
 
     def test_life_sky_grid(self):
         """Check sky-grid dimensions and total solid angle."""

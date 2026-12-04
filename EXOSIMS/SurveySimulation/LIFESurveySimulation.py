@@ -10,11 +10,12 @@ from EXOSIMS.Prototypes.SurveySimulation import SurveySimulation
 class LIFESurveySimulation(SurveySimulation):
     """LIFE survey simulation extending the EXOSIMS SurveySimulation.
 
-    The base class retains responsibility for mission scheduling,
-    observations, and simulation state.
+    The base class provides module initialization, simulation state,
+    and shared scheduling utilities.
 
-    LIFE-specific methods coordinate the Observatory, ZodiacalLight,
-    and OpticalSystem modules without duplicating their physics.
+    LIFE-specific methods implement detection-only mission scheduling
+    and coordinate the Observatory, ZodiacalLight, and OpticalSystem
+    modules without duplicating their physics.
 
     Inherited constructor options and attributes are documented in the parent class.
 
@@ -259,6 +260,148 @@ class LIFESurveySimulation(SurveySimulation):
             checked_context,
             evaluate_observation=evaluate_observation,
         )
+
+    def run_sim(self):
+        """Execute a single-visit, detection-only LIFE survey.
+
+        Results are stored in the inherited Design Reference Mission
+        (DRM) list using the conventional EXOSIMS detection fields.
+
+        Notes:
+            Target selection uses independent planning-population
+            statistics. Realized planetary properties are accessed
+            only after a target has been selected.
+
+            Characterization, false alarms, revisits, and formation
+            maneuvers are not modeled. Zero characterization times
+            and statuses denote observations that were not performed.
+
+            The initial mission loop stops when no target is immediately
+            eligible. Advancement to future visibility windows is handled
+            separately.
+        """
+        OS = self.OpticalSystem
+        TL = self.TargetList
+        SU = self.SimulatedUniverse
+        Obs = self.Observatory
+        TK = self.TimeKeeping
+
+        if OS.haveOcculter:
+            raise NotImplementedError(
+                "LIFE mission execution does not support occulter maneuvers."
+            )
+
+        det_mode = next(mode for mode in OS.observingModes if mode["detectionMode"])
+
+        if det_mode is not TL.filter_mode:
+            raise NotImplementedError(
+                "LIFE mission execution requires the TargetList "
+                "reference detection mode."
+            )
+
+        message = f"OB{TK.OBnumber}: LIFE detection survey beginning."
+        self.logger.info(message)
+        self.vprint(message)
+
+        sInd = None
+        ObsNum = len(self.DRM)
+
+        termination_reason = "Mission resources exhausted."
+
+        while not TK.mission_is_over(OS, Obs, det_mode):
+            DRM, next_sInd, det_intTime, waitTime = self.next_target(
+                sInd,
+                det_mode,
+            )
+
+            if next_sInd is None:
+                termination_reason = "No immediately eligible LIFE targets."
+                break
+
+            sInd = next_sInd
+
+            if waitTime is not None and waitTime != 0 * u.day:
+                raise NotImplementedError(
+                    "LIFE formation maneuver times are not yet supported."
+                )
+
+            ObsNum += 1
+
+            DRM["star_ind"] = sInd
+            DRM["star_name"] = TL.Name[sInd]
+            DRM["arrival_time"] = TK.currentTimeNorm.to(u.day).copy()
+            DRM["OB_nb"] = TK.OBnumber
+            DRM["ObsNum"] = ObsNum
+
+            pInds = np.flatnonzero(SU.plan2star == sInd)
+            DRM["plan_inds"] = pInds
+
+            (
+                detected,
+                det_fZ,
+                det_JEZ,
+                det_systemParams,
+                det_SNR,
+                FA,
+            ) = self.observation_detection(
+                sInd,
+                det_intTime.copy(),
+                det_mode,
+            )
+
+            DRM["det_time"] = det_intTime.to(u.day)
+            DRM["det_status"] = detected
+            DRM["det_SNR"] = det_SNR
+            DRM["det_fZ"] = det_fZ.to(self.fZ_unit)
+            DRM["det_JEZ"] = det_JEZ.to(self.JEZ_unit)
+            DRM["det_params"] = det_systemParams
+
+            # Preserve the conventional not-characterized status.
+            # No characterization exposure or physical calculation occurs.
+            DRM["char_time"] = 0.0 * u.day
+            DRM["char_status"] = np.zeros(pInds.size, dtype=int)
+            DRM["char_SNR"] = np.zeros(pInds.size, dtype=float)
+            DRM["char_fZ"] = 0.0 * self.fZ_unit
+            DRM["char_params"] = {}
+            DRM["char_mode"] = None
+
+            # False alarms are not modeled in the current LIFE survey.
+            DRM["FA_det_status"] = int(FA)
+            DRM["FA_char_status"] = 0
+            DRM["FA_char_SNR"] = 0.0
+            DRM["FA_char_JEZ"] = 0.0 * self.JEZ_unit
+            DRM["FA_char_dMag"] = 0.0
+            DRM["FA_char_WA"] = 0.0 * u.arcsec
+
+            DRM["det_mode"] = {
+                key: value
+                for key, value in det_mode.items()
+                if key not in ("inst", "syst")
+            }
+
+            DRM["exoplanetObsTime"] = TK.exoplanetObsTime.copy()
+
+            self.DRM.append(DRM)
+
+            message = (
+                f"LIFE observation {ObsNum}: "
+                f"{TL.Name[sInd]}, "
+                f"{np.count_nonzero(detected == 1)} detections."
+            )
+            self.logger.info(message)
+            self.vprint(message)
+
+            if np.isinf(TK.OBduration) and TK.missionPortion < 1.0:
+                self.arbitrary_time_advancement(
+                    TK.currentTimeNorm.to(u.day).copy() - DRM["arrival_time"]
+                )
+
+        message = (
+            f"LIFE survey ended: {termination_reason} "
+            f"Results stored in SurveySimulation.DRM."
+        )
+        self.logger.info(message)
+        self.vprint(message)
 
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
