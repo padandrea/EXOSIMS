@@ -660,6 +660,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         survey.JEZ_unit = u.ph / u.s / u.m**2 / u.arcsec**2
 
         survey.DRM = []
+        survey.defaultAddExoplanetObsTime = True
         survey.logger = Mock()
         survey.vprint = Mock()
 
@@ -844,6 +845,160 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
         self.assertEqual(survey.DRM, [])
         survey.observation_detection.assert_not_called()
+
+    def test_run_sim_waits_for_visibility(self):
+        """Wait for a future visible target with configurable idle accounting."""
+        for charge_idle in (True, False):
+            with self.subTest(charge_idle=charge_idle):
+                survey, mode = self._make_life_mission_loop()
+
+                survey.defaultAddExoplanetObsTime = charge_idle
+                survey.intTimeFilterInds = np.array([0])
+
+                survey.koMaps["nuller"][0, :2] = False
+
+                survey.run_sim()
+
+                self.assertEqual(len(survey.DRM), 1)
+
+                record = survey.DRM[0]
+
+                self.assertEqual(record["star_ind"], 0)
+
+                self.assertAlmostEqual(
+                    record["arrival_time"].to_value(u.day),
+                    2.0,
+                )
+
+                self.assertAlmostEqual(
+                    survey.TimeKeeping.currentTimeNorm.to_value(u.day),
+                    3.8,
+                )
+
+                expected_science_time = 3.8 if charge_idle else 1.8
+
+                self.assertAlmostEqual(
+                    survey.TimeKeeping.exoplanetObsTime.to_value(u.day),
+                    expected_science_time,
+                )
+
+                survey.observation_detection.assert_called_once()
+
+    def test_run_sim_no_future_visibility(self):
+        """Terminate when no remaining target becomes observable."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.koMaps["nuller"][:] = False
+
+        survey.run_sim()
+
+        self.assertEqual(survey.DRM, [])
+
+        self.assertEqual(
+            survey.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        survey.observation_detection.assert_not_called()
+
+    def test_run_sim_advances_to_next_observing_block(self):
+        """Advance across an observing-block boundary and scheduled gap."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.TimeKeeping = TimeKeeping(
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=0.5,
+            OBduration=2.0,
+            verbose=False,
+        )
+
+        survey.defaultAddExoplanetObsTime = False
+        survey.intTimeFilterInds = np.array([0])
+
+        survey.koMaps["nuller"][0, :4] = False
+
+        survey.run_sim()
+
+        self.assertEqual(len(survey.DRM), 1)
+
+        record = survey.DRM[0]
+
+        self.assertEqual(record["star_ind"], 0)
+        self.assertEqual(record["OB_nb"], 1)
+
+        self.assertAlmostEqual(
+            record["arrival_time"].to_value(u.day),
+            4.0,
+        )
+
+        self.assertAlmostEqual(
+            survey.TimeKeeping.currentTimeNorm.to_value(u.day),
+            5.8,
+        )
+
+        self.assertAlmostEqual(
+            survey.TimeKeeping.exoplanetObsTime.to_value(u.day),
+            1.8,
+        )
+
+    def test_run_sim_no_feasible_remaining_exposure(self):
+        """Do not wait for targets that cannot fit the remaining budget."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.TargetList.int_tmin[:] = 12.0 * u.day
+
+        survey.run_sim()
+
+        self.assertEqual(survey.DRM, [])
+
+        self.assertEqual(
+            survey.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        survey.observation_detection.assert_not_called()
+
+    def test_run_sim_non_science_time_mission_boundary(self):
+        """Bound reserved non-science time by the remaining mission life."""
+        survey, mode = self._make_life_mission_loop()
+
+        survey.TimeKeeping = TimeKeeping(
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=0.5,
+            verbose=False,
+        )
+
+        survey.intTimeFilterInds = np.array([0])
+
+        tk = survey.TimeKeeping
+
+        self.assertTrue(
+            tk.allocate_time(
+                7.0 * u.day,
+                addExoplanetObsTime=False,
+            )
+        )
+
+        survey.run_sim()
+
+        self.assertEqual(len(survey.DRM), 1)
+
+        self.assertAlmostEqual(
+            survey.DRM[0]["arrival_time"].to_value(u.day),
+            7.0,
+        )
+
+        self.assertAlmostEqual(
+            tk.currentTimeNorm.to_value(u.day),
+            10.0,
+        )
+
+        self.assertAlmostEqual(
+            tk.exoplanetObsTime.to_value(u.day),
+            1.8,
+        )
 
     def test_life_sky_grid(self):
         """Check sky-grid dimensions and total solid angle."""

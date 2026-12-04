@@ -276,9 +276,10 @@ class LIFESurveySimulation(SurveySimulation):
             maneuvers are not modeled. Zero characterization times
             and statuses denote observations that were not performed.
 
-            The initial mission loop stops when no target is immediately
-            eligible. Advancement to future visibility windows is handled
-            separately.
+            When no target is immediately eligible, the scheduler advances
+            to a future keepout-grid epoch or observing block. The survey
+            terminates when no further feasible observations remain or
+            mission resources are exhausted.
         """
         OS = self.OpticalSystem
         TL = self.TargetList
@@ -315,7 +316,10 @@ class LIFESurveySimulation(SurveySimulation):
             )
 
             if next_sInd is None:
-                termination_reason = "No immediately eligible LIFE targets."
+                if self.advance_life_mission(det_mode):
+                    continue
+
+                termination_reason = "No further feasible LIFE observations."
                 break
 
             sInd = next_sInd
@@ -392,9 +396,24 @@ class LIFESurveySimulation(SurveySimulation):
             self.vprint(message)
 
             if np.isinf(TK.OBduration) and TK.missionPortion < 1.0:
-                self.arbitrary_time_advancement(
-                    TK.currentTimeNorm.to(u.day).copy() - DRM["arrival_time"]
+                observation_duration = TK.currentTimeNorm - DRM["arrival_time"]
+
+                reserved_time = (
+                    observation_duration * (1.0 - TK.missionPortion) / TK.missionPortion
                 )
+
+                reserved_time = min(
+                    reserved_time,
+                    TK.missionLife.to(u.day) - TK.currentTimeNorm,
+                    TK.OBendTimes[TK.OBnumber] - TK.currentTimeNorm,
+                )
+
+                if reserved_time > 0 * u.day:
+                    if not TK.allocate_time(
+                        reserved_time,
+                        addExoplanetObsTime=False,
+                    ):
+                        raise RuntimeError("Could not allocate LIFE non-science time.")
 
         message = (
             f"LIFE survey ended: {termination_reason} "
@@ -402,6 +421,147 @@ class LIFESurveySimulation(SurveySimulation):
         )
         self.logger.info(message)
         self.vprint(message)
+
+    def advance_life_mission(self, mode):
+        """Advance LIFE mission time when no target is immediately eligible.
+
+        Args:
+            mode (dict):
+                Detection observing mode.
+
+        Returns:
+            bool:
+                True if mission time or observing-block state advanced.
+                False if no further advancement is feasible.
+
+        Notes:
+            Future scheduling uses only independent reference integration
+            times, target visit counts, mission resources, and keepout
+            geometry.
+
+            Waiting within an observing block respects the inherited
+            defaultAddExoplanetObsTime setting. Gaps between observing
+            blocks are not charged as exoplanet observing time.
+
+            Visibility is sampled using the existing keepout grid rather
+            than continuously optimized observation start times.
+        """
+        OS = self.OpticalSystem
+        Obs = self.Observatory
+        TK = self.TimeKeeping
+
+        sInds = self.revisitFilter(
+            self.intTimeFilterInds,
+            TK.currentTimeNorm,
+        )
+
+        if sInds.size == 0:
+            return False
+
+        overhead = Obs.settlingTime + mode["syst"]["ohTime"]
+        multiplier = float(mode["timeMultiplier"])
+
+        remaining_mission_time = TK.missionLife.to(u.day) - TK.currentTimeNorm
+
+        remaining_science_time = (
+            TK.missionLife.to(u.day) * TK.missionPortion - TK.exoplanetObsTime
+        )
+
+        remaining_time = min(
+            remaining_mission_time,
+            remaining_science_time,
+        )
+
+        reference_times = self.calc_targ_intTime(
+            sInds,
+            TK.currentTimeAbs + np.zeros(sInds.size) * u.day,
+            mode,
+        )
+
+        allocated_times = reference_times * multiplier + overhead
+
+        valid = (
+            np.isfinite(reference_times.to_value(u.day))
+            & (reference_times > 0 * u.day)
+            & (reference_times * multiplier <= OS.intCutoff)
+            & (allocated_times <= remaining_time)
+        )
+
+        sInds = sInds[valid]
+
+        if sInds.size == 0:
+            return False
+
+        # Reject advancement if none of the remaining targets has
+        # any observable keepout samples after the earliest exposure start.
+        exposure_start = TK.currentTimeAbs + overhead
+
+        ko_times = self.koTimes.tai.mjd
+        ko_map = self.koMaps[mode["syst"]["name"]]
+
+        future_start = np.searchsorted(
+            ko_times,
+            exposure_start.tai.mjd,
+            side="left",
+        )
+
+        if future_start >= ko_times.size:
+            return False
+
+        if not np.any(ko_map[sInds, future_start:]):
+            return False
+
+        current_time = TK.currentTimeNorm.copy()
+        block_end = TK.OBendTimes[TK.OBnumber]
+
+        # Move to the next observing block when the current one ends.
+        if current_time >= block_end:
+            if TK.OBnumber + 1 >= len(TK.OBstartTimes):
+                return False
+
+            previous_block = TK.OBnumber
+
+            TK.advancetToStartOfNextOB()
+
+            if TK.currentTimeNorm < current_time or TK.OBnumber <= previous_block:
+                raise RuntimeError(
+                    "LIFE observing-block advancement made no valid progress."
+                )
+
+            return True
+
+        # Retry at the next keepout-grid epoch or the end of the
+        # current observing block, whichever occurs first.
+        grid_times = (self.koTimes - TK.missionStart).to(u.day)
+
+        future_grid_times = grid_times[grid_times > current_time]
+
+        if future_grid_times.size == 0:
+            return False
+
+        next_time = min(
+            future_grid_times[0],
+            block_end,
+            TK.missionLife.to(u.day),
+        )
+
+        idle_time = next_time - current_time
+
+        if idle_time <= 0 * u.day:
+            return False
+
+        success = TK.allocate_time(
+            idle_time,
+            addExoplanetObsTime=self.defaultAddExoplanetObsTime,
+        )
+
+        if not success:
+            return False
+
+        if TK.currentTimeNorm <= current_time:
+            raise RuntimeError("LIFE mission-time advancement made no progress.")
+
+        return True
 
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
