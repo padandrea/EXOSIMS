@@ -1,5 +1,6 @@
 """Tests for original P-Pop universe import."""
 
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -663,6 +664,144 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
 
 class TestLIFESimulatedUniverseIntegration(unittest.TestCase):
     """Validate full physical LIFE module integration."""
+
+    def test_life_system_archive_roundtrip(self):
+        """Restore archived LIFE populations without rereading P-Pop rows."""
+        specs = make_full_life_mission_specs(
+            self,
+            multiple_mission_universes=True,
+        )
+
+        source = LIFESimulatedUniverse(**deepcopy(specs))
+        restored = LIFESimulatedUniverse(**deepcopy(specs))
+
+        wavelengths = [5, 10, 15] * u.um
+
+        for universe_id, expected_count in ((0, 2), (1, 1), (2, 0)):
+            with self.subTest(universe_id=universe_id):
+                source.select_ppop_universe(universe_id)
+
+                initial_r = source.r.copy()
+                initial_v = source.v.copy()
+                initial_spectra = source.get_planet_spectra(wavelengths)
+
+                # Archive after orbital propagation.
+                source.propag_system(0, 10 * u.day)
+
+                systems = source.dump_systems()
+
+                # Exercise the EXOSIMS pickle archive format.
+                systems = pickle.loads(pickle.dumps(systems))
+
+                with patch.object(
+                    restored.PlanetPopulation,
+                    "get_ppop_universe",
+                    side_effect=AssertionError(
+                        "Planetary catalog unexpectedly reloaded."
+                    ),
+                ):
+                    restored.load_systems(systems)
+
+                self.assertEqual(restored.nPlans, expected_count)
+
+                self.assertEqual(
+                    restored._outspec["ppop_universe_id"],
+                    universe_id,
+                )
+
+                np.testing.assert_array_equal(
+                    restored.sInds,
+                    np.unique(restored.plan2star),
+                )
+
+                np.testing.assert_array_equal(restored.r, initial_r)
+                np.testing.assert_array_equal(restored.v, initial_v)
+
+                np.testing.assert_array_equal(
+                    restored.get_planet_spectra(wavelengths),
+                    initial_spectra,
+                )
+
+                archived_again = restored.dump_systems()
+
+                for name, expected in systems.items():
+                    with self.subTest(field=name):
+                        np.testing.assert_array_equal(
+                            archived_again[name],
+                            expected,
+                        )
+
+                if expected_count:
+                    original_temperature = restored.Tp[0].copy()
+
+                    systems["Tp"][0] += 10 * u.K
+
+                    self.assertEqual(
+                        restored.Tp[0],
+                        original_temperature,
+                    )
+
+                    exported = restored.dump_systems()
+                    exported["Tp"][0] += 20 * u.K
+
+                    self.assertEqual(
+                        restored.Tp[0],
+                        original_temperature,
+                    )
+
+    def test_invalid_life_system_archives(self):
+        """Reject incompatible archives without altering active systems."""
+        su = LIFESimulatedUniverse(**make_full_life_mission_specs(self))
+
+        original = su.dump_systems()
+        initial_r = su.r.copy()
+        initial_v = su.v.copy()
+
+        invalid_archives = []
+
+        missing_temperature = deepcopy(original)
+        del missing_temperature["Tp"]
+        invalid_archives.append(missing_temperature)
+
+        invalid_catalog = deepcopy(original)
+        invalid_catalog["ppop_catalog_sha256"] = "invalid"
+        invalid_archives.append(invalid_catalog)
+
+        invalid_targets = deepcopy(original)
+        invalid_targets["target_names"] = invalid_targets["target_names"][::-1]
+        invalid_archives.append(invalid_targets)
+
+        invalid_mapping = deepcopy(original)
+        invalid_mapping["plan2star"][0] = su.TargetList.nStars
+        invalid_archives.append(invalid_mapping)
+
+        invalid_temperature = deepcopy(original)
+        invalid_temperature["Tp"][0] = -1 * u.K
+        invalid_archives.append(invalid_temperature)
+
+        invalid_shape = deepcopy(original)
+        invalid_shape["Rp"] = invalid_shape["Rp"][:1]
+        invalid_archives.append(invalid_shape)
+
+        invalid_geometry = deepcopy(original)
+        invalid_geometry["ppop_ang_sep"] += 1 * u.arcsec
+        invalid_archives.append(invalid_geometry)
+
+        for index, systems in enumerate(invalid_archives):
+            with self.subTest(archive=index):
+                with self.assertRaises(ValueError):
+                    su.load_systems(systems)
+
+                np.testing.assert_array_equal(su.r, initial_r)
+                np.testing.assert_array_equal(su.v, initial_v)
+
+                current = su.dump_systems()
+
+                for name, expected in original.items():
+                    np.testing.assert_array_equal(
+                        current[name],
+                        expected,
+                    )
 
     def test_physical_initialization_contract(self):
         """Validate generic initialization requirements for fixed LIFE planets."""
