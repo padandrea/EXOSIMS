@@ -431,11 +431,28 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
         self.assertAlmostEqual(su.d[0].to_value(u.AU), 1.0, places=3)
         self.assertTrue(np.isnan(su.dMag[0]))
 
+    def test_scalar_and_single_element_propagation_time(self):
+        """Verify equivalent scalar and single-element time inputs."""
+        scalar = self.make_initialized_universe()
+        vector = self.make_initialized_universe()
+
+        scalar.propag_system(0, 10 * u.day)
+        vector.propag_system(0, np.array([10.0]) * u.day)
+
+        np.testing.assert_array_equal(scalar.r, vector.r)
+        np.testing.assert_array_equal(scalar.v, vector.v)
+
     def test_invalid_propagation_time(self):
-        """Reject negative and nonfinite propagation times."""
+        """Reject negative, nonfinite and ambiguous propagation times."""
         su = self.make_initialized_universe()
 
-        for dt in (-1 * u.day, np.nan * u.day):
+        for dt in (
+            -1 * u.day,
+            np.nan * u.day,
+            np.array([-1.0]) * u.day,
+            np.array([np.nan]) * u.day,
+            np.array([1.0, 2.0]) * u.day,
+        ):
             with self.subTest(dt=dt):
                 with self.assertRaises(ValueError):
                     su.propag_system(0, dt)

@@ -517,6 +517,9 @@ class LIFESimulatedUniverse(SimulatedUniverse):
 
         days = np.asarray(dt.to_value(u.day), dtype=float)
 
+        if days.shape == (1,):
+            days = days[0]
+
         if days.ndim != 0 or not np.isfinite(days) or days < 0:
             raise ValueError("dt must be finite and nonnegative.")
 
