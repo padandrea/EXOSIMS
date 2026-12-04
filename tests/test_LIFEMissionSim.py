@@ -1,7 +1,9 @@
 """End-to-end integration tests for LIFE missions."""
 
+import json
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
 import astropy.units as u
 import numpy as np
@@ -116,6 +118,184 @@ class TestLIFEMissionSim(unittest.TestCase):
 
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
+
+    def test_life_configuration_roundtrip(self):
+        """Reconstruct a LIFE mission from its exported specification."""
+        specs = make_full_life_mission_specs(
+            self,
+            multiple_mission_universes=True,
+        )
+
+        specs["modules"]["SurveyEnsemble"] = "LIFESurveyEnsemble"
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            nokoMap=False,
+            nofZ=False,
+            int_dMag=16.0,
+            defaultAddExoplanetObsTime=False,
+            seed=42,
+            nopar=False,
+            checkInputs=True,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["starlightSuppressionSystems"][0]["koAngles_Sun"] = [
+            45.0,
+            180.0,
+        ]
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        original = MissionSim(**deepcopy(specs))
+
+        # Export the configuration after selecting another realization.
+        original.reset_sim(
+            genNewPlanets=True,
+            rewindPlanets=True,
+            seed=42,
+        )
+
+        path = Path(specs["cachedir"]) / "life_outspec.json"
+
+        original.genOutSpec(tofile=str(path))
+
+        self.assertTrue(path.is_file())
+
+        exported = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            exported["ppop_universe_id"],
+            1,
+        )
+
+        self.assertEqual(
+            exported["modules"]["SurveyEnsemble"],
+            "LIFESurveyEnsemble",
+        )
+
+        # Reconstruct using only the exported configuration.
+        restored = MissionSim(**deepcopy(exported))
+
+        self.assertIsInstance(
+            restored.SurveyEnsemble,
+            LIFESurveyEnsemble,
+        )
+
+        original_su = original.SimulatedUniverse
+        restored_su = restored.SimulatedUniverse
+
+        original_tl = original.TargetList
+        restored_tl = restored.TargetList
+
+        self.assertEqual(original.seed, restored.seed)
+
+        self.assertEqual(
+            original_su.nPlans,
+            restored_su.nPlans,
+        )
+
+        self.assertEqual(
+            restored_su._outspec["ppop_universe_id"],
+            1,
+        )
+
+        np.testing.assert_array_equal(
+            original_tl.Name,
+            restored_tl.Name,
+        )
+
+        np.testing.assert_array_equal(
+            original_tl.int_tmin,
+            restored_tl.int_tmin,
+        )
+
+        # Verify identical planetary properties.
+        for name in (
+            "plan2star",
+            "Rp",
+            "Mp",
+            "Tp",
+            "nEZ",
+            "a",
+            "e",
+            "M0",
+            "r",
+            "v",
+        ):
+            with self.subTest(attribute=name):
+                np.testing.assert_array_equal(
+                    getattr(original_su, name),
+                    getattr(restored_su, name),
+                )
+
+        # Preserve both independent population catalogs.
+        self.assertEqual(
+            original.PlanetPopulation.ppop_sha256,
+            restored.PlanetPopulation.ppop_sha256,
+        )
+
+        self.assertEqual(
+            original.Completeness.PlanetPopulation.ppop_sha256,
+            restored.Completeness.PlanetPopulation.ppop_sha256,
+        )
+
+        self.assertIsNot(
+            restored.PlanetPopulation,
+            restored.Completeness.PlanetPopulation,
+        )
+
+        # Verify identical mission results.
+        original.run_sim()
+        restored.run_sim()
+
+        original_drm = original.SurveySimulation.DRM
+        restored_drm = restored.SurveySimulation.DRM
+
+        self.assertGreater(len(original_drm), 0)
+
+        self.assertEqual(
+            len(original_drm),
+            len(restored_drm),
+        )
+
+        for first, second in zip(original_drm, restored_drm):
+            self.assertEqual(
+                first["star_name"],
+                second["star_name"],
+            )
+
+            self.assertEqual(
+                first["arrival_time"],
+                second["arrival_time"],
+            )
+
+            self.assertEqual(
+                first["det_time"],
+                second["det_time"],
+            )
+
+            np.testing.assert_array_equal(
+                first["plan_inds"],
+                second["plan_inds"],
+            )
+
+            np.testing.assert_array_equal(
+                first["det_status"],
+                second["det_status"],
+            )
+
+            np.testing.assert_allclose(
+                first["det_SNR"],
+                second["det_SNR"],
+                rtol=1e-10,
+                atol=0,
+            )
 
     def test_fixed_ppop_mission_ensemble(self):
         """Execute each fixed realization exactly once."""

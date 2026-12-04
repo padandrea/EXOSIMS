@@ -122,6 +122,35 @@ class TestLIFEPlanetPopulation(unittest.TestCase):
         self.assertTrue(pop._outspec["ppop_ranges_are_empirical"])
         self.assertEqual(pop._outspec["ppop_catalog"], str(self.path.resolve()))
 
+        empirical = pop._outspec["ppop_empirical_parameters"]
+
+        for name in (
+            "arange",
+            "erange",
+            "Irange",
+            "Orange",
+            "wrange",
+            "prange",
+            "Rprange",
+            "Mprange",
+            "scaleOrbits",
+            "constrainOrbits",
+            "eta",
+        ):
+            with self.subTest(parameter=name):
+                self.assertNotIn(name, pop._outspec)
+                self.assertIn(name, empirical)
+
+                expected = getattr(pop, name)
+
+                if isinstance(expected, u.Quantity):
+                    expected = expected.value
+
+                np.testing.assert_array_equal(
+                    empirical[name],
+                    expected,
+                )
+
     def test_indexed_physical_population_access(self):
         """Preserve physical properties, identifiers and empty systems."""
         self.header.extend("Porb thetap rp AngSep Abond AgeomMIR Tp Ds z".split())

@@ -255,6 +255,12 @@ class LIFEPlanetPopulation(PlanetPopulation):
             constrainOrbits=False,
             **specs,
         )
+        # Preserve catalog-derived population parameters as metadata
+        # rather than independent sampling inputs.
+        self._outspec["ppop_empirical_parameters"] = {
+            name: self._outspec.pop(name) for name in sorted(forbidden)
+        }
+
         self._outspec["ppop_sha256"] = self.ppop_sha256
         self._outspec["ppop_planet_count"] = self.ppop_planet_count
         self._outspec["ppop_nonempty_universes"] = self.ppop_nonempty_universes
