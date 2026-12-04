@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import astropy.units as u
 import numpy as np
+from astropy.time import Time
 
 from EXOSIMS.Observatory.LIFEObservatory import LIFEObservatory
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
@@ -389,6 +390,251 @@ class TestLIFESurveySimulation(unittest.TestCase):
         )
 
         self.assertEqual(result, (None, None))
+
+    def _make_life_scheduler(self):
+        """Construct a scheduler with controlled planning inputs."""
+        survey = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        mode = {
+            "detectionMode": True,
+            "timeMultiplier": 1.5,
+            "syst": {
+                "name": "nuller",
+                "ohTime": 0.2 * u.day,
+            },
+        }
+
+        survey.TargetList = SimpleNamespace(
+            nStars=4,
+            filter_mode=mode,
+            int_tmin=np.array([1.0, 2.0, 3.0, 4.0]) * u.day,
+        )
+
+        survey.OpticalSystem = SimpleNamespace(
+            haveOcculter=False,
+            intCutoff=10.0 * u.day,
+            observingModes=[mode],
+        )
+
+        survey.Observatory = SimpleNamespace(
+            settlingTime=0.1 * u.day,
+        )
+
+        survey.TimeKeeping = SimpleNamespace(
+            currentTimeAbs=Time(
+                60634.0,
+                format="mjd",
+                scale="tai",
+            ),
+            currentTimeNorm=0.0 * u.day,
+            get_ObsDetectionMaxIntTime=Mock(
+                return_value=(
+                    5.0 * u.day,
+                    5.0 * u.day,
+                    5.0 * u.day,
+                )
+            ),
+        )
+
+        survey.starVisits = np.zeros(4, dtype=int)
+        survey.lastObsTimes = np.zeros(4) * u.day
+        survey.nVisitsMax = 5
+        survey.intTimeFilterInds = np.arange(4)
+
+        survey.koTimes = Time(
+            60634.0 + np.arange(11),
+            format="mjd",
+            scale="tai",
+        )
+
+        survey.koMaps = {
+            "nuller": np.ones((4, 11), dtype=bool),
+        }
+
+        survey.Completeness = SimpleNamespace(
+            get_ppop_detection_statistics=Mock(
+                side_effect=lambda times, tl, inds, mode: {
+                    "expected_detections": (inds + 1) / 4.0,
+                    "probability_at_least_one": (inds + 1) / 4.0,
+                }
+            ),
+        )
+
+        return survey, mode
+
+    def test_calc_targ_intTime_reference(self):
+        """Reuse physical reference times with correct target indexing."""
+        survey, mode = self._make_life_scheduler()
+
+        result = survey.calc_targ_intTime(
+            np.array([3, 1]),
+            survey.koTimes[:2],
+            mode,
+        )
+
+        np.testing.assert_array_equal(
+            result.to_value(u.day),
+            np.array([4.0, 2.0]),
+        )
+
+        result[0] = 9.0 * u.day
+
+        self.assertEqual(
+            survey.TargetList.int_tmin[3],
+            4.0 * u.day,
+        )
+
+    def test_calc_targ_intTime_wrong_mode(self):
+        """Reject reference times calculated for a different mode."""
+        survey, mode = self._make_life_scheduler()
+
+        with self.assertRaises(NotImplementedError):
+            survey.calc_targ_intTime(
+                np.array([0]),
+                survey.koTimes[:1],
+                dict(mode),
+            )
+
+    def test_next_target_selection_bookkeeping(self):
+        """Select a target without allocating observation time."""
+        survey, mode = self._make_life_scheduler()
+
+        DRM, sInd, intTime, waitTime = survey.next_target(
+            None,
+            mode,
+        )
+
+        self.assertEqual(DRM, {})
+        self.assertEqual(sInd, 3)
+        self.assertEqual(intTime, 4.0 * u.day)
+        self.assertEqual(waitTime, 0.0 * u.day)
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.array([0, 0, 0, 1]),
+        )
+
+        self.assertAlmostEqual(
+            survey.lastObsTimes[3].to_value(u.day),
+            0.3,
+        )
+
+        self.assertEqual(
+            survey.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        survey.TimeKeeping.get_ObsDetectionMaxIntTime.assert_called_once()
+
+        self.assertFalse(hasattr(survey, "SimulatedUniverse"))
+
+    def test_next_target_invalid_integration_times(self):
+        """Exclude nonpositive and nonfinite science integration times."""
+        survey, mode = self._make_life_scheduler()
+
+        for invalid in (0.0, -1.0, np.nan, np.inf):
+            with self.subTest(invalid=invalid):
+                survey.starVisits[:] = 0
+                survey.TargetList.int_tmin[3] = invalid * u.day
+
+                _, sInd, intTime, _ = survey.next_target(
+                    None,
+                    mode,
+                )
+
+                self.assertEqual(sInd, 2)
+                self.assertEqual(intTime, 3.0 * u.day)
+
+    def test_next_target_time_budget(self):
+        """Exclude exposures exceeding any mission-time constraint."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.TimeKeeping.get_ObsDetectionMaxIntTime.return_value = (
+            5.0 * u.day,
+            2.5 * u.day,
+            4.0 * u.day,
+        )
+
+        _, sInd, intTime, _ = survey.next_target(None, mode)
+
+        self.assertEqual(sInd, 1)
+        self.assertEqual(intTime, 2.0 * u.day)
+
+    def test_next_target_integration_cutoff(self):
+        """Apply the integration cutoff to the multiplied exposure."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.OpticalSystem.intCutoff = 5.0 * u.day
+
+        _, sInd, intTime, _ = survey.next_target(None, mode)
+
+        self.assertEqual(sInd, 2)
+        self.assertEqual(intTime, 3.0 * u.day)
+
+    def test_next_target_intermediate_keepout(self):
+        """Reject a target entering keepout during its exposure."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.koMaps["nuller"][3, 3] = False
+
+        _, sInd, intTime, _ = survey.next_target(None, mode)
+
+        self.assertEqual(sInd, 2)
+        self.assertEqual(intTime, 3.0 * u.day)
+
+    def test_next_target_multiplier_keepout(self):
+        """Include timeMultiplier when checking observation visibility."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.koMaps["nuller"][3, 5] = False
+
+        _, sInd, intTime, _ = survey.next_target(None, mode)
+
+        self.assertEqual(sInd, 2)
+        self.assertEqual(intTime, 3.0 * u.day)
+
+    def test_next_target_keepout_map_boundary(self):
+        """Reject exposures extending beyond available keepout samples."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.koTimes = survey.koTimes[:6]
+        survey.koMaps["nuller"] = survey.koMaps["nuller"][:, :6]
+
+        _, sInd, intTime, _ = survey.next_target(None, mode)
+
+        self.assertEqual(sInd, 2)
+        self.assertEqual(intTime, 3.0 * u.day)
+
+    def test_next_target_exhausted(self):
+        """Return no target when all eligible stars have been visited."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.starVisits[:] = 1
+
+        result = survey.next_target(None, mode)
+
+        self.assertEqual(result, ({}, None, None, None))
+
+        survey.Completeness.get_ppop_detection_statistics.assert_not_called()
+
+    def test_next_target_no_available_budget(self):
+        """Return no target when no science integration time remains."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.TimeKeeping.get_ObsDetectionMaxIntTime.return_value = (
+            5.0 * u.day,
+            0.0 * u.day,
+            5.0 * u.day,
+        )
+
+        result = survey.next_target(None, mode)
+
+        self.assertEqual(result, ({}, None, None, None))
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.zeros(4, dtype=int),
+        )
 
     def test_life_sky_grid(self):
         """Check sky-grid dimensions and total solid angle."""

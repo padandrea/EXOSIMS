@@ -260,6 +260,168 @@ class LIFESurveySimulation(SurveySimulation):
             evaluate_observation=evaluate_observation,
         )
 
+    def calc_targ_intTime(self, sInds, startTimes, mode):
+        """Return physical reference integration times for LIFE targets.
+
+        Args:
+            sInds (numpy.ndarray):
+                Candidate target-star indices, shape (n_candidates,).
+            startTimes (astropy.time.Time):
+                Absolute observation start times, shape (n_candidates,).
+                Unused under fixed reference observing conditions.
+            mode (dict):
+                Detection observing mode.
+
+        Returns:
+            astropy.units.Quantity:
+                Reference science integration times in days, shape
+                (n_candidates,). Undefined times remain NaN.
+
+        Notes:
+            Planning uses the reference observation configuration.
+            Actual observation execution uses time-dependent planetary
+            geometry and zodiacal backgrounds.
+        """
+        TL = self.TargetList
+
+        if mode is not TL.filter_mode:
+            raise NotImplementedError(
+                "LIFE reference integration times require the TargetList "
+                "reference observing mode."
+            )
+
+        sInds = np.atleast_1d(np.asarray(sInds, dtype=int))
+
+        return TL.int_tmin[sInds].to(u.day).copy()
+
+    def next_target(self, old_sInd, mode):
+        """Select an eligible target for a single LIFE detection visit.
+
+        Args:
+            old_sInd (int or None):
+                Index of the previously observed target.
+            mode (dict):
+                Detection observing mode.
+
+        Returns:
+            tuple:
+                Observation DRM dictionary, selected target index,
+                science integration time in days, and slew time in days.
+                If no target is eligible, the last three values are None.
+
+        Notes:
+            Formation maneuver times and fuel costs are not yet modeled.
+            Visibility is checked over the allocated exposure interval
+            using the existing EXOSIMS keepout map.
+
+            Observations extending beyond the available keepout-map
+            samples are conservatively rejected.
+        """
+        OS = self.OpticalSystem
+        TL = self.TargetList
+        Obs = self.Observatory
+        TK = self.TimeKeeping
+
+        if OS.haveOcculter:
+            raise NotImplementedError(
+                "LIFE scheduling does not support occulter maneuvers."
+            )
+
+        DRM = {}
+
+        overhead = Obs.settlingTime + mode["syst"]["ohTime"]
+        multiplier = float(mode["timeMultiplier"])
+
+        if not np.isfinite(multiplier) or multiplier < 1.0:
+            raise ValueError("timeMultiplier must be finite and at least one.")
+
+        if not np.isfinite(overhead.to_value(u.day)) or overhead < 0 * u.day:
+            raise ValueError("Observation overhead must be finite and nonnegative.")
+
+        exposure_start = TK.currentTimeAbs.copy() + overhead
+        exposure_start_norm = TK.currentTimeNorm.copy() + overhead
+
+        sInds = self.revisitFilter(
+            self.intTimeFilterInds,
+            exposure_start_norm,
+        )
+
+        if sInds.size == 0:
+            return DRM, None, None, None
+
+        max_int_time = min(TK.get_ObsDetectionMaxIntTime(Obs, mode))
+
+        if max_int_time <= 0 * u.day:
+            return DRM, None, None, None
+
+        slewTimes = np.zeros(TL.nStars) * u.day
+        intTimes = np.zeros(TL.nStars) * u.day
+
+        startTimes = exposure_start + slewTimes
+
+        intTimes[sInds] = self.calc_targ_intTime(
+            sInds,
+            startTimes[sInds],
+            mode,
+        )
+
+        candidate_times = intTimes[sInds]
+
+        valid = (
+            np.isfinite(candidate_times.to_value(u.day))
+            & (candidate_times > 0 * u.day)
+            & (candidate_times <= max_int_time)
+            & (candidate_times * multiplier <= OS.intCutoff)
+        )
+
+        sInds = sInds[valid]
+
+        if sInds.size == 0:
+            return DRM, None, None, None
+
+        start_mjd = startTimes.tai.mjd
+        end_mjd = start_mjd.copy()
+
+        end_mjd[sInds] = (startTimes[sInds] + intTimes[sInds] * multiplier).tai.mjd
+
+        ko_times = self.koTimes.tai.mjd
+        ko_map = self.koMaps[mode["syst"]["name"]]
+
+        if ko_times.size == 0:
+            raise ValueError("LIFE scheduling requires a nonempty keepout map.")
+
+        covered = (start_mjd[sInds] >= ko_times[0]) & (end_mjd[sInds] <= ko_times[-1])
+
+        sInds = sInds[covered]
+
+        if sInds.size == 0:
+            return DRM, None, None, None
+
+        sInds = self.keepout_filter(
+            sInds,
+            start_mjd,
+            end_mjd,
+            ko_map,
+        )
+
+        if sInds.size == 0:
+            return DRM, None, None, None
+
+        sInd, waitTime = self.choose_next_target(
+            old_sInd,
+            sInds,
+            slewTimes,
+            intTimes[sInds],
+        )
+
+        if sInd is None:
+            return DRM, None, None, waitTime
+
+        self.starVisits[sInd] += 1
+        self.lastObsTimes[sInd] = exposure_start_norm
+
+        return DRM, sInd, intTimes[sInd], waitTime
+
     def revisitFilter(self, sInds, tmpCurrentTimeNorm):
         """Restrict LIFE scheduling to previously unvisited targets.
 
