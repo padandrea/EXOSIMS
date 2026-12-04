@@ -7,6 +7,7 @@ import astropy.units as u
 import numpy as np
 
 from EXOSIMS.MissionSim import MissionSim
+from EXOSIMS.SurveyEnsemble.LIFESurveyEnsemble import LIFESurveyEnsemble
 from EXOSIMS.SimulatedUniverse.LIFESimulatedUniverse import (
     LIFESimulatedUniverse,
 )
@@ -115,6 +116,167 @@ class TestLIFEMissionSim(unittest.TestCase):
 
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
+
+    def test_fixed_ppop_mission_ensemble(self):
+        """Execute each fixed realization exactly once."""
+        specs = make_full_life_mission_specs(
+            self,
+            multiple_mission_universes=True,
+        )
+
+        specs["modules"]["SurveyEnsemble"] = "LIFESurveyEnsemble"
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            nokoMap=False,
+            nofZ=False,
+            int_dMag=16.0,
+            defaultAddExoplanetObsTime=False,
+            seed=42,
+            nopar=False,
+            checkInputs=True,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["starlightSuppressionSystems"][0]["koAngles_Sun"] = [
+            45.0,
+            180.0,
+        ]
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        mission = MissionSim(**deepcopy(specs))
+
+        ensemble = mission.SurveyEnsemble
+        survey = mission.SurveySimulation
+        su = mission.SimulatedUniverse
+        comp = mission.Completeness
+        planning_population = comp.PlanetPopulation
+
+        self.assertIsInstance(ensemble, LIFESurveyEnsemble)
+
+        # Reject an oversized ensemble before executing any mission.
+        with self.assertRaisesRegex(
+            ValueError,
+            "exceeds the remaining P-Pop universes",
+        ):
+            mission.run_ensemble(4)
+
+        self.assertEqual(su._outspec["ppop_universe_id"], 0)
+        self.assertEqual(survey.DRM, [])
+        self.assertEqual(
+            mission.TimeKeeping.currentTimeNorm,
+            0 * u.day,
+        )
+
+        # Execute all three realizations, including universe zero.
+        results = mission.run_ensemble(
+            3,
+            genNewPlanets=True,
+            rewindPlanets=True,
+        )
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(
+            ensemble.ppop_universe_ids,
+            [0, 1, 2],
+        )
+
+        expected_planet_counts = [2, 1, 0]
+
+        for universe_id, drm in enumerate(results):
+            with self.subTest(universe_id=universe_id):
+                self.assertEqual(len(drm), 2)
+
+                self.assertTrue(
+                    all(record["ppop_universe_id"] == universe_id for record in drm)
+                )
+
+                observed_planets = sum(record["plan_inds"].size for record in drm)
+
+                self.assertEqual(
+                    observed_planets,
+                    expected_planet_counts[universe_id],
+                )
+
+                if universe_id == 2:
+                    for record in drm:
+                        self.assertEqual(
+                            record["det_status"].size,
+                            0,
+                        )
+
+                        self.assertEqual(
+                            record["det_SNR"].size,
+                            0,
+                        )
+
+        # Verify that module identities remain synchronized.
+        self.assertIs(mission.modules, survey.modules)
+
+        self.assertIs(
+            mission.modules["SurveyEnsemble"],
+            ensemble,
+        )
+
+        self.assertIs(mission.Completeness, comp)
+        self.assertIs(
+            comp.PlanetPopulation,
+            planning_population,
+        )
+
+        self.assertEqual(su._outspec["ppop_universe_id"], 2)
+        self.assertEqual(su.nPlans, 0)
+
+        # Explicitly return to universe zero and repeat it.
+        su.select_ppop_universe(0)
+
+        repeated = mission.run_ensemble(
+            2,
+            genNewPlanets=False,
+            rewindPlanets=True,
+        )
+
+        self.assertEqual(len(repeated), 2)
+        self.assertEqual(
+            ensemble.ppop_universe_ids,
+            [0, 0],
+        )
+
+        for drm in repeated:
+            self.assertEqual(len(drm), len(results[0]))
+
+            for original, record in zip(results[0], drm):
+                self.assertEqual(
+                    record["star_name"],
+                    original["star_name"],
+                )
+
+                np.testing.assert_array_equal(
+                    record["det_status"],
+                    original["det_status"],
+                )
+
+                np.testing.assert_allclose(
+                    record["det_SNR"],
+                    original["det_SNR"],
+                    rtol=1e-10,
+                    atol=0,
+                )
+
+        # Previously returned mission results remain independent.
+        self.assertIsNot(repeated[0], repeated[1])
+        self.assertEqual(len(results), 3)
+
+        self.assertEqual(
+            results[2][0]["ppop_universe_id"],
+            2,
+        )
 
     def test_sequential_ppop_universe_reset(self):
         """Advance through fixed realizations without changing planning."""
