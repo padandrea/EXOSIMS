@@ -7,6 +7,7 @@ from unittest.mock import patch
 import json
 import pandas as pd
 
+import astropy.constants as const
 import astropy.units as u
 import numpy as np
 
@@ -634,6 +635,67 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
 
 class TestLIFESimulatedUniverseIntegration(unittest.TestCase):
     """Validate full physical LIFE module integration."""
+
+    def test_physical_initialization_contract(self):
+        """Validate generic initialization requirements for fixed LIFE planets."""
+        su = LIFESimulatedUniverse(**make_full_life_mission_specs(self))
+
+        required_attributes = [
+            "plan2star",
+            "a",
+            "e",
+            "I",
+            "O",
+            "w",
+            "Min",
+            "M0",
+            "Rp",
+            "Mp",
+            "p",
+            "r",
+            "v",
+            "d",
+            "s",
+            "phi",
+            "nEZ",
+            "dMag",
+            "WA",
+        ]
+
+        for name in required_attributes:
+            with self.subTest(attribute=name):
+                self.assertTrue(hasattr(su, name))
+
+                if name not in ("Min", "r", "v"):
+                    self.assertEqual(len(getattr(su, name)), su.nPlans)
+
+        self.assertEqual(su.r.shape, (su.nPlans, 3))
+        self.assertEqual(su.v.shape, (su.nPlans, 3))
+
+        np.testing.assert_array_equal(
+            np.linalg.norm(su.r.to_value(u.AU), axis=1),
+            su.d.to_value(u.AU),
+        )
+
+        self.assertTrue(np.all(su.s <= su.d))
+
+        # Propagate the first planet through one complete orbital period.
+        pInd = 0
+        sInd = su.plan2star[pInd]
+
+        Ms = su.TargetList.MsTrue[[sInd]]
+        Mp = su.Mp[pInd]
+        mu = (const.G * (Mp + Ms)).to("AU3/day2")
+
+        period = np.sqrt(4 * np.pi**2 * su.a[pInd] ** 3 / mu).to(u.day)
+
+        r0 = su.r[pInd].copy()
+        v0 = su.v[pInd].copy()
+
+        su.propag_system(sInd, period)
+
+        np.testing.assert_allclose(r0, su.r[pInd])
+        np.testing.assert_allclose(v0, su.v[pInd])
 
     def test_full_life_simulated_universe_initialization(self):
         """Initialize and propagate a fixed mission population through LIFE modules."""

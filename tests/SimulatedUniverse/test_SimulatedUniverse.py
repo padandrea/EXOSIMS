@@ -1,6 +1,5 @@
 import unittest
 from tests.TestSupport.Info import resource_path
-from tests.TestSupport.LIFE import make_full_life_mission_specs
 from tests.TestSupport.Utilities import RedirectStreams
 import EXOSIMS.SimulatedUniverse
 from EXOSIMS.Prototypes.SimulatedUniverse import SimulatedUniverse
@@ -85,12 +84,6 @@ class TestSimulatedUniverse(unittest.TestCase):
     def instantiate_mod(self, mod, addkeys=None):
         """For small sized targetlist, there's a non-negligible chance of producing
         zero planets.  Allow up to 3 redos"""
-        if mod.__name__ == "LIFESimulatedUniverse":
-            spec = make_full_life_mission_specs(self)
-            spec.update(addkeys or {})
-            with RedirectStreams(stdout=self.dev_null):
-                return mod(**spec)
-
         obj = None
         for j in range(3):
             try:
@@ -135,6 +128,8 @@ class TestSimulatedUniverse(unittest.TestCase):
         ]
 
         for mod in self.allmods:
+            if mod.__name__ == "LIFESimulatedUniverse":
+                continue
             obj = self.instantiate_mod(mod)
 
             # verify that all attributes are there
