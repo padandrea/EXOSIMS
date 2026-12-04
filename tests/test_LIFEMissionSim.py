@@ -116,6 +116,109 @@ class TestLIFEMissionSim(unittest.TestCase):
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
 
+    def test_fixed_population_mission_reset(self):
+        """Reset and rerun a mission with the same physical P-Pop universe."""
+        specs = make_full_life_mission_specs(
+            self,
+            empty_mission_star="STAR_A",
+        )
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            nokoMap=False,
+            nofZ=False,
+            int_dMag=16.0,
+            defaultAddExoplanetObsTime=False,
+            seed=42,
+            nopar=True,
+            checkInputs=True,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["starlightSuppressionSystems"][0]["koAngles_Sun"] = [
+            45.0,
+            180.0,
+        ]
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        mission = MissionSim(**deepcopy(specs))
+
+        survey = mission.SurveySimulation
+        su = mission.SimulatedUniverse
+        tk = mission.TimeKeeping
+
+        initial_r = su.r.copy()
+        initial_v = su.v.copy()
+        initial_radii = su.Rp.copy()
+        initial_mapping = su.plan2star.copy()
+        initial_temperature = su.Tp.copy()
+
+        mission.run_sim()
+
+        self.assertEqual(len(survey.DRM), 2)
+        first_drm = deepcopy(survey.DRM)
+
+        mission.reset_sim(
+            genNewPlanets=False,
+            rewindPlanets=True,
+            seed=42,
+        )
+
+        # Verify mission state reset.
+        self.assertEqual(survey.DRM, [])
+        self.assertEqual(tk.currentTimeNorm, 0 * u.day)
+        self.assertEqual(tk.exoplanetObsTime, 0 * u.day)
+
+        self.assertTrue(np.all(survey.starVisits == 0))
+        self.assertTrue(np.all(survey.propagTimes == 0 * u.day))
+        self.assertTrue(np.all(survey.lastObsTimes == 0 * u.day))
+
+        # Verify that the original population is retained.
+        np.testing.assert_array_equal(su.Rp, initial_radii)
+        np.testing.assert_array_equal(su.Tp, initial_temperature)
+        np.testing.assert_array_equal(su.plan2star, initial_mapping)
+
+        # Verify that planetary orbits are rewound.
+        np.testing.assert_array_equal(su.r, initial_r)
+        np.testing.assert_array_equal(su.v, initial_v)
+
+        # Execute the same mission again.
+        mission.run_sim()
+
+        self.assertEqual(len(survey.DRM), len(first_drm))
+
+        for first, second in zip(first_drm, survey.DRM):
+            self.assertEqual(first["star_name"], second["star_name"])
+
+            np.testing.assert_array_equal(
+                first["plan_inds"],
+                second["plan_inds"],
+            )
+
+            np.testing.assert_array_equal(
+                first["det_status"],
+                second["det_status"],
+            )
+
+            np.testing.assert_allclose(
+                first["det_SNR"],
+                second["det_SNR"],
+                rtol=1e-10,
+                atol=0,
+            )
+
+            self.assertEqual(first["det_time"], second["det_time"])
+            self.assertEqual(
+                first["arrival_time"],
+                second["arrival_time"],
+            )
+
     def test_full_life_mission_execution(self):
         """Execute a complete physical LIFE detection-only mission."""
         specs = make_full_life_mission_specs(

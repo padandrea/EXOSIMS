@@ -239,6 +239,34 @@ class TestLIFESimulatedUniverse(unittest.TestCase):
             atol=1e-10,
         )
 
+    def test_rewind_to_ppop_snapshot(self):
+        """Restore the original P-Pop orbit after propagation."""
+        for universe_id in (0, 1):
+            with self.subTest(universe_id=universe_id):
+                su = self.make_initialized_universe(
+                    universe_id=universe_id,
+                )
+
+                initial_r = su.r.copy()
+                initial_v = su.v.copy()
+                initial_nu = su.nu.copy()
+                source_nu = su.ppop_nu.copy()
+
+                su.propag_system(0, 10 * u.day)
+
+                self.assertFalse(np.allclose(su.r.value, initial_r.value))
+
+                np.testing.assert_array_equal(
+                    su.ppop_nu,
+                    source_nu,
+                )
+
+                su.init_systems()
+
+                np.testing.assert_array_equal(su.r, initial_r)
+                np.testing.assert_array_equal(su.v, initial_v)
+                np.testing.assert_array_equal(su.nu, initial_nu)
+
     def test_exosims_projected_position(self):
         """Preserve P-Pop orbital orientation and projected position."""
         su = self.make_initialized_universe(universe_id=1)

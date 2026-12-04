@@ -323,6 +323,7 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         self.nu = data["nu"].copy()
 
         # Preserve source quantities for traceability.
+        self.ppop_nu = data["nu"].copy()
         self.ppop_r_orbit = data["r_orbit"].copy()
         self.ppop_ang_sep = data["AngSep"].copy()
         self.ppop_nstar = data["Nstar"].copy()
@@ -354,6 +355,7 @@ class LIFESimulatedUniverse(SimulatedUniverse):
                 "AgeomMIR",
                 "Tp",
                 "nu",
+                "ppop_nu",
                 "ppop_r_orbit",
                 "ppop_nstar",
                 "ppop_star_name",
@@ -454,6 +456,7 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         mu = G * (self.Mp + self.TargetList.MsTrue[self.plan2star])
         self.mu_AU3_div_day2 = mu.to_value(self.AU3_div_day2)
 
+        self.nu = self.ppop_nu.copy()
         nu = self.nu.to_value(u.rad)
 
         p, q = self._orbital_basis(
