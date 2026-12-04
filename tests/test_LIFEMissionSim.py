@@ -116,6 +116,152 @@ class TestLIFEMissionSim(unittest.TestCase):
         self.assertIsInstance(outspec, dict)
         self.assertIn("modules", outspec)
 
+    def test_sequential_ppop_universe_reset(self):
+        """Advance through fixed realizations without changing planning."""
+        specs = make_full_life_mission_specs(
+            self,
+            multiple_mission_universes=True,
+        )
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            settlingTime=0.1,
+            ntFlux=4,
+            nokoMap=False,
+            nofZ=False,
+            int_dMag=16.0,
+            defaultAddExoplanetObsTime=False,
+            seed=42,
+            nopar=True,
+            checkInputs=True,
+        )
+
+        specs["starlightSuppressionSystems"][0]["ohTime"] = 0.2
+        specs["starlightSuppressionSystems"][0]["koAngles_Sun"] = [
+            45.0,
+            180.0,
+        ]
+        specs["observingModes"][0]["timeMultiplier"] = 1.5
+
+        mission = MissionSim(**deepcopy(specs))
+
+        survey = mission.SurveySimulation
+        su = mission.SimulatedUniverse
+        tl = mission.TargetList
+        comp = mission.Completeness
+        planning_population = comp.PlanetPopulation
+
+        initial_attributes = list(su.planet_atts)
+        initial_radii = su.Rp.copy()
+        reference_times = tl.int_tmin.copy()
+        indices = np.arange(tl.nStars)
+        mode = tl.filter_mode
+
+        initial_probabilities = comp.get_ppop_detection_statistics(
+            reference_times,
+            tl,
+            indices,
+            mode,
+        )["probability_at_least_one"].copy()
+
+        self.assertEqual(su.nPlans, 2)
+
+        mission.run_sim()
+        self.assertEqual(len(survey.DRM), 2)
+
+        # Advance through every remaining realization,
+        # including an empty universe.
+        for universe_id, expected_count in ((1, 1), (2, 0)):
+            with self.subTest(universe_id=universe_id):
+                mission.reset_sim(
+                    genNewPlanets=True,
+                    seed=42,
+                )
+
+                self.assertEqual(
+                    su._outspec["ppop_universe_id"],
+                    universe_id,
+                )
+                self.assertEqual(su.nPlans, expected_count)
+                self.assertEqual(su.planet_atts, initial_attributes)
+
+                self.assertEqual(su.r.shape, (expected_count, 3))
+                self.assertEqual(su.v.shape, (expected_count, 3))
+
+                self.assertEqual(survey.DRM, [])
+                self.assertEqual(
+                    survey.fullSpectra.shape,
+                    (expected_count,),
+                )
+                self.assertEqual(
+                    survey.partialSpectra.shape,
+                    (expected_count,),
+                )
+                self.assertTrue(np.all(survey.starVisits == 0))
+
+                self.assertEqual(
+                    mission.TimeKeeping.currentTimeNorm,
+                    0 * u.day,
+                )
+
+                self.assertIs(mission.TargetList, tl)
+                self.assertIs(mission.Completeness, comp)
+                self.assertIs(
+                    comp.PlanetPopulation,
+                    planning_population,
+                )
+
+                np.testing.assert_array_equal(
+                    tl.int_tmin,
+                    reference_times,
+                )
+
+                probabilities = comp.get_ppop_detection_statistics(
+                    reference_times,
+                    tl,
+                    indices,
+                    mode,
+                )["probability_at_least_one"]
+
+                np.testing.assert_array_equal(
+                    probabilities,
+                    initial_probabilities,
+                )
+
+                if universe_id == 1:
+                    np.testing.assert_array_equal(
+                        su.Rp.to_value(u.earthRad),
+                        [4.0],
+                    )
+
+        # Never silently wrap around the catalog.
+        with self.assertRaisesRegex(ValueError, "universe ID"):
+            mission.reset_sim(genNewPlanets=True)
+
+        self.assertEqual(su._outspec["ppop_universe_id"], 2)
+        self.assertEqual(su.nPlans, 0)
+
+        # Explicitly return to the original realization.
+        su.select_ppop_universe(0)
+
+        mission.reset_sim(
+            genNewPlanets=False,
+            rewindPlanets=True,
+            seed=42,
+        )
+
+        self.assertEqual(su.nPlans, 2)
+        self.assertEqual(su._outspec["ppop_universe_id"], 0)
+
+        np.testing.assert_array_equal(su.Rp, initial_radii)
+
+        self.assertEqual(su.planet_atts, initial_attributes)
+        self.assertEqual(survey.fullSpectra.shape, (2,))
+
     def test_fixed_population_mission_reset(self):
         """Reset and rerun a mission with the same physical P-Pop universe."""
         specs = make_full_life_mission_specs(

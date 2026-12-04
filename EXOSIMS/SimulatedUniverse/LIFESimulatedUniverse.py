@@ -349,20 +349,38 @@ class LIFESimulatedUniverse(SimulatedUniverse):
         self._outspec["ppop_universe_id"] = int(uid)
         self._outspec["ppop_total_universes"] = specs.get("ppop_total_universes")
 
-        self.planet_atts.extend(
-            [
-                "Abond",
-                "AgeomMIR",
-                "Tp",
-                "nu",
-                "ppop_nu",
-                "ppop_r_orbit",
-                "ppop_nstar",
-                "ppop_star_name",
-                "ppop_ang_sep",
-                "planet_sky_positions",
-            ]
-        )
+        for name in (
+            "Abond",
+            "AgeomMIR",
+            "Tp",
+            "nu",
+            "ppop_nu",
+            "ppop_r_orbit",
+            "ppop_nstar",
+            "ppop_star_name",
+            "ppop_ang_sep",
+            "planet_sky_positions",
+        ):
+            if name not in self.planet_atts:
+                self.planet_atts.append(name)
+
+    def select_ppop_universe(self, universe_id):
+        """Load and initialize an existing P-Pop realization.
+
+        Args:
+            universe_id (int):
+                Zero-based identifier in the existing mission catalog.
+
+        Notes:
+            The TargetList and independent completeness population
+            remain unchanged. Survey storage must be reset before
+            executing another mission.
+        """
+        specs = dict(self._outspec)
+        specs["ppop_universe_id"] = universe_id
+
+        self.gen_physical_properties(**specs)
+        self.init_systems()
 
     def get_planet_spectra(self, wavelengths, pInds=None):
         """Return thermal photon spectra for selected planets.

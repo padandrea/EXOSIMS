@@ -9,7 +9,11 @@ import pandas as pd
 from tests.TestSupport.Info import resource_path
 
 
-def make_full_life_mission_specs(test_case, empty_mission_star=None):
+def make_full_life_mission_specs(
+    test_case,
+    empty_mission_star=None,
+    multiple_mission_universes=False,
+):
     """Construct physical LIFE integration-test catalogs and configuration.
 
     Args:
@@ -18,6 +22,8 @@ def make_full_life_mission_specs(test_case, empty_mission_star=None):
         empty_mission_star (str or None):
             Optional star without planets in the mission realization.
             The independent planning population remains unchanged.
+        multiple_mission_universes (bool):
+            Include two additional mission realizations, one empty.
 
     Returns:
         dict:
@@ -103,6 +109,9 @@ def make_full_life_mission_specs(test_case, empty_mission_star=None):
         planet(0, 0, "STAR_A", 1.0),
     ]
 
+    if multiple_mission_universes:
+        mission_rows.append(planet(1, 0, "STAR_A", 4.0))
+
     write_population(
         mission_path,
         [row for row in mission_rows if row[2] != empty_mission_star],
@@ -169,7 +178,7 @@ def make_full_life_mission_specs(test_case, empty_mission_star=None):
         catalogpath=str(catalogpath),
         ppop_catalog=str(mission_path),
         ppop_universe_id=0,
-        ppop_total_universes=1,
+        ppop_total_universes=3 if multiple_mission_universes else 1,
         ppop_nstars=3,
         ppop_star_names=generating_names,
         completeness_specs={

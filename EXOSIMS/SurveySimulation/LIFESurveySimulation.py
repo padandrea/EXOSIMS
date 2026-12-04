@@ -54,6 +54,37 @@ class LIFESurveySimulation(SurveySimulation):
             Configuration passed to the inherited EXOSIMS module.
     """
 
+    def reset_sim(self, genNewPlanets=True, rewindPlanets=True, seed=None):
+        """Reset a LIFE mission using fixed P-Pop realizations.
+
+        Args:
+            genNewPlanets (bool):
+                Advance to the next predefined P-Pop universe.
+            rewindPlanets (bool):
+                Restore initial orbital positions when retaining
+                the current universe.
+            seed (int or None):
+                Random seed passed to the inherited reset method.
+
+        Raises:
+            ValueError:
+                If the next universe is outside the catalog range.
+        """
+        if genNewPlanets:
+            su = self.SimulatedUniverse
+            current_id = su._outspec["ppop_universe_id"]
+
+            su.select_ppop_universe(current_id + 1)
+
+            # The newly selected universe is already initialized.
+            rewindPlanets = False
+
+        return super().reset_sim(
+            genNewPlanets=False,
+            rewindPlanets=rewindPlanets,
+            seed=seed,
+        )
+
     @staticmethod
     def make_life_sky_grid(
         half_width: u.Quantity,
