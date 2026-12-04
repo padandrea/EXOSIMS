@@ -183,6 +183,7 @@ class LIFEObservatory(ObservatoryL2Halo):
         self.nulling_baseline_range = nulling_range
         self.imaging_baseline_range = imaging_range
 
+        self._outspec["haloStartTime"] = self.haloStartTime.to_value(u.day)
         self._outspec["nulling_baseline"] = baseline.to_value(u.m)
         self._outspec["baseline_ratio"] = ratio
         self._outspec["nulling_baseline_range"] = (

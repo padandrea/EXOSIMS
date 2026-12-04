@@ -177,6 +177,38 @@ class TestLIFEObservatory(unittest.TestCase):
         self.assertAlmostEqual(observatory._outspec["nulling_baseline"], 14.5)
         self.assertAlmostEqual(observatory._outspec["baseline_ratio"], 6.0)
 
+    def test_halo_start_time_roundtrip(self):
+        """Preserve the configured halo starting phase during reset."""
+        observatory = LIFEObservatory(
+            haloStartTime=25.0,
+            cachedir=self.observatory.cachedir,
+            forceStaticEphem=True,
+            verbose=False,
+        )
+
+        self.assertEqual(
+            observatory.haloStartTime,
+            25.0 * u.day,
+        )
+
+        self.assertEqual(
+            observatory._outspec["haloStartTime"],
+            25.0,
+        )
+
+        # Reinitialize using the exported configuration.
+        observatory.__init__(**deepcopy(observatory._outspec))
+
+        self.assertEqual(
+            observatory.haloStartTime,
+            25.0 * u.day,
+        )
+
+        self.assertEqual(
+            observatory._outspec["haloStartTime"],
+            25.0,
+        )
+
     def test_configurable_baselines_and_overheads(self):
         """Check unit conversion, ratio configuration, and EXOSIMS settling time."""
         observatory = self.observatory
