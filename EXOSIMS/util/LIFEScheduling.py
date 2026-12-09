@@ -7,6 +7,53 @@ from scipy.optimize import minimize
 
 
 # ============================================================
+# Shared mission-wide detection objectives
+# ============================================================
+
+def mission_reward(counts, objective="E", covered=None):
+    """Return exact mission reward or marginal reward.
+
+    Counts contain the detectable planet counts per aligned
+    planning universe. Covered identifies universes already
+    covered by the current schedule.
+
+    E counts additional planets on previously unvisited targets.
+    P counts only newly covered universes.
+    """
+    counts = np.asarray(counts)
+
+    if (
+        counts.ndim != 1
+        or counts.size == 0
+        or not (
+            np.issubdtype(counts.dtype, np.integer)
+            or counts.dtype == np.bool_
+        )
+        or np.any(counts < 0)
+    ):
+        raise ValueError("Invalid per-universe detection counts.")
+
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
+    if covered is not None:
+        covered = np.asarray(covered)
+
+        if covered.shape != counts.shape or covered.dtype != np.bool_:
+            raise ValueError("Invalid universe coverage mask.")
+
+    if objective == "E":
+        return float(np.mean(counts))
+
+    detected = counts > 0
+
+    if covered is not None:
+        detected = detected & ~covered
+
+    return float(np.mean(detected))
+
+
+# ============================================================
 # BILP - Initial allocation
 # ============================================================
 
