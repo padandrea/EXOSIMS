@@ -868,13 +868,41 @@ class TestLIFESurveySimulation(unittest.TestCase):
             cherryPickStars=["STAR_A", "STAR_B", "STAR_C"],
         )
 
-        for depth in (1, 3, 5):
-            with self.subTest(depth=depth):
+        configurations = (
+            ("greedy", 1),
+            ("lookahead", 1),
+            ("lookahead", 3),
+            ("lookahead", 5),
+            ("slsqp", 1),
+            ("ayo", 1),
+            ("random", 1),
+        )
+
+        for policy, depth in configurations:
+            with self.subTest(policy=policy, depth=depth):
                 survey = LIFESurveySimulation(**deepcopy(specs))
 
-                survey.configure_life_lookahead(
+                tl = survey.TargetList
+
+                if policy == "slsqp":
+                    for sInd in range(tl.nStars):
+                        matrix = survey.Completeness.get_ppop_detection_times(
+                            tl,
+                            sInd,
+                            tl.filter_mode,
+                        )
+
+                        finite = matrix[np.isfinite(matrix)]
+
+                        if finite.size:
+                            tl.int_tmin[sInd] = 1.01 * np.min(finite)
+
+                survey.configure_life_chronological_policy(
+                    policy=policy,
                     depth=depth,
                     beam_width=8,
+                    random_seed=42,
+                    n_bins=400,
                 )
 
                 self.assertEqual(
@@ -960,6 +988,88 @@ class TestLIFESurveySimulation(unittest.TestCase):
                     )
 
                     previous_end = end
+
+    def test_life_greedy_differs_from_lookahead_one(self):
+        """Distinguish completeness and yield-efficiency policies."""
+        survey, mode = self._make_life_scheduler()
+
+        tk = survey.TimeKeeping
+
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 6.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([6.0]) * u.day
+
+        grid = np.arange(0.0, 6.25, 0.25)
+
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        survey.koMaps["nuller"] = np.ones(
+            (4, grid.size),
+            dtype=bool,
+        )
+
+        matrices = [
+            np.array(
+                [
+                    [1.0, 1.0, 1.0],
+                    [np.inf, np.inf, np.inf],
+                ]
+            )
+            * u.day,
+            np.array([[2.0], [2.0]]) * u.day,
+            np.empty((2, 0)) * u.day,
+            np.empty((2, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        survey.configure_life_chronological_policy(
+            policy="greedy",
+        )
+
+        greedy = survey._life_lookahead_search(
+            0.0,
+            frozenset(),
+        )
+
+        survey.configure_life_chronological_policy(
+            policy="lookahead",
+            depth=1,
+        )
+
+        lookahead = survey._life_lookahead_search(
+            0.0,
+            frozenset(),
+        )
+
+        self.assertEqual(greedy[0], 1)
+        self.assertEqual(lookahead[0], 0)
+
+        for _ in range(2):
+            survey.configure_life_chronological_policy(
+                policy="random",
+                random_seed=42,
+            )
+
+            action = survey._life_lookahead_search(
+                0.0,
+                frozenset(),
+            )
+
+            if _ == 0:
+                first_action = action
+            else:
+                self.assertEqual(action, first_action)
+
+        np.testing.assert_array_equal(
+            survey.starVisits,
+            np.zeros(4),
+        )
+
+        self.assertEqual(tk.currentTimeNorm, 0.0 * u.day)
 
     def test_next_target_selection_bookkeeping(self):
         """Select a target without allocating observation time."""

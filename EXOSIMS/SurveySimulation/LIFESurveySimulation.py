@@ -968,6 +968,172 @@ class LIFESurveySimulation(SurveySimulation):
 
         return allocation
 
+    def configure_life_chronological_policy(
+        self,
+        policy="lookahead",
+        depth=1,
+        beam_width=8,
+        random_seed=42,
+        n_bins=400,
+    ):
+        """Configure a chronological LIFE scheduling policy.
+
+        Greedy and randomized scheduling share the Lookahead
+        exposure candidates. SLSQP and AYO construct static
+        allocations and use a common visibility-aware dispatch.
+        """
+        if policy not in ("greedy", "lookahead", "random", "slsqp", "ayo"):
+            raise ValueError("Unknown LIFE scheduling policy.")
+
+        if self.TimeKeeping.currentTimeNorm != 0 * u.day:
+            raise ValueError("Configure the policy at mission start.")
+
+        if np.any(self.starVisits):
+            raise ValueError("Configure the policy before observations.")
+
+        self.configure_life_lookahead(
+            depth=depth if policy == "lookahead" else 1,
+            beam_width=beam_width,
+        )
+
+        config = self._life_lookahead_config
+        config["policy"] = policy
+
+        TL = self.TargetList
+        comp = self.Completeness
+        mode = config["mode"]
+
+        if policy == "lookahead":
+            return
+
+        if policy == "random":
+            rng = np.random.default_rng(random_seed)
+
+            config["random_priority"] = rng.permutation(TL.nStars)
+
+            return
+
+        if policy == "greedy":
+            first_detection_times = []
+
+            for sInd in range(TL.nStars):
+                matrix = comp.get_ppop_detection_times(
+                    TL,
+                    sInd,
+                    mode,
+                ).to_value(u.day)
+
+                first = np.min(
+                    matrix,
+                    axis=1,
+                    initial=np.inf,
+                )
+
+                first_detection_times.append(np.sort(first))
+
+            config["first_detection_times"] = first_detection_times
+
+            return
+
+        budget = config["end"]
+        overhead = config["overhead"]
+        multiplier = config["multiplier"]
+
+        if budget <= overhead:
+            allocation = np.zeros(TL.nStars)
+
+        elif policy == "slsqp":
+            allocation = self.optimize_life_expected_yield(
+                budget * u.day,
+                mode,
+                n_bins=n_bins,
+            ).to_value(u.day)
+
+        else:
+            from EXOSIMS.util.LIFEAYO import allocate_ayo
+
+            upper = min(
+                config["cutoff"],
+                (budget - overhead) / multiplier,
+            )
+
+            curves = []
+
+            for sInd in range(TL.nStars):
+                matrix = comp.get_ppop_detection_times(
+                    TL,
+                    sInd,
+                    mode,
+                )
+
+                fitted = comp._fit_detection_curves(
+                    matrix,
+                    upper * 86400.0,
+                    n_bins,
+                )
+
+                curves.append(fitted["expected_detections"][0])
+
+            allocation = allocate_ayo(
+                curves,
+                config["options"],
+                budget,
+                overhead,
+                multiplier,
+            )
+
+        if (
+            allocation.shape != (TL.nStars,)
+            or np.any(~np.isfinite(allocation))
+            or np.any(allocation < 0)
+            or np.any(allocation > config["cutoff"] + 1e-9)
+        ):
+            raise RuntimeError("Invalid LIFE allocation.")
+
+        charged = multiplier * np.sum(allocation) + overhead * np.count_nonzero(
+            allocation
+        )
+
+        if charged > budget + 1e-9:
+            raise RuntimeError("LIFE allocation exceeded the budget.")
+
+        config["planned_allocation"] = allocation.copy()
+
+        statistics = comp.get_ppop_detection_statistics(
+            allocation * u.day,
+            TL,
+            np.arange(TL.nStars),
+            mode,
+        )
+
+        options = []
+
+        for exposure, reward in zip(
+            allocation,
+            statistics["expected_detections"],
+        ):
+            if exposure > 0 and reward > 0:
+                rate = reward / (overhead + multiplier * exposure)
+
+                options.append(
+                    (
+                        np.array([exposure]),
+                        np.array([reward]),
+                        np.array([rate]),
+                    )
+                )
+
+            else:
+                options.append(
+                    (
+                        np.empty(0),
+                        np.empty(0),
+                        np.empty(0),
+                    )
+                )
+
+        config["options"] = options
+
     def configure_life_lookahead(self, depth=1, beam_width=8):
         """Configure chronological expected-yield scheduling.
 
@@ -1193,8 +1359,52 @@ class LIFESurveySimulation(SurveySimulation):
         """Return the first action of a bounded lookahead search."""
         config = self._life_lookahead_config
 
-        if not self._life_lookahead_actions(now, visited):
+        actions = self._life_lookahead_actions(
+            now,
+            visited,
+        )
+
+        if not actions:
             return None
+
+        policy = config.get("policy", "lookahead")
+
+        if policy == "greedy":
+
+            def greedy_rank(action):
+                sInd, exposure, cost, reward = action
+
+                first = config["first_detection_times"][sInd]
+
+                probability = (
+                    np.searchsorted(
+                        first,
+                        exposure,
+                        side="right",
+                    )
+                    / first.size
+                )
+
+                return (
+                    -probability,
+                    cost,
+                    sInd,
+                    exposure,
+                )
+
+            return min(actions, key=greedy_rank)
+
+        if policy == "random":
+            priority = config["random_priority"]
+
+            return min(
+                actions,
+                key=lambda action: (
+                    priority[action[0]],
+                    -action[3] / action[2],
+                    action[1],
+                ),
+            )
 
         # State: end time, visited targets, total reward, first action.
         beam = [(now, frozenset(visited), 0.0, None)]
