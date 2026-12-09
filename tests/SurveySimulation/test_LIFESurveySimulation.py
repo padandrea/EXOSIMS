@@ -2547,6 +2547,145 @@ class TestLIFESurveySimulationIntegration(unittest.TestCase):
             np.zeros(su.nPlans, dtype=int),
         )
 
+    def test_full_life_bilp_slsqp_integration(self):
+        """Validate BILP and SLSQP using native LIFE mission modules."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+            cherryPickStars=["STAR_A", "STAR_B", "STAR_C"],
+        )
+
+        survey = LIFESurveySimulation(**deepcopy(specs))
+
+        tl = survey.TargetList
+        comp = survey.Completeness
+        mode = tl.filter_mode
+
+        self.assertEqual(tl.nStars, 3)
+
+        self.assertIsNot(
+            comp.PlanetPopulation,
+            survey.SimulatedUniverse.PlanetPopulation,
+        )
+
+        budget = 10.0 * u.day
+
+        overhead = survey.Observatory.settlingTime + mode["syst"]["ohTime"]
+
+        multiplier = mode["timeMultiplier"]
+
+        indices = np.arange(tl.nStars)
+
+        # Obtain physical detection thresholds from the planning population.
+        matrices = [comp.get_ppop_detection_times(tl, int(i), mode) for i in indices]
+
+        # Set deterministic test reference exposures using native thresholds.
+        # STAR_B has no planets in the planning population.
+        productive = []
+
+        for i, matrix in enumerate(matrices):
+            finite = matrix[np.isfinite(matrix)]
+
+            if finite.size:
+                tl.int_tmin[i] = 1.01 * np.min(finite)
+                productive.append(i)
+
+        self.assertEqual(len(productive), 2)
+
+        initial = survey.initialize_life_bilp(
+            budget,
+            mode,
+        )
+
+        optimized = survey.optimize_life_expected_yield(
+            budget,
+            mode,
+        )
+
+        self.assertEqual(initial.shape, (tl.nStars,))
+        self.assertEqual(optimized.shape, (tl.nStars,))
+
+        self.assertEqual(
+            np.count_nonzero(initial.value),
+            2,
+        )
+
+        for allocation in (initial, optimized):
+            self.assertTrue(np.all(np.isfinite(allocation)))
+            self.assertTrue(np.all(allocation >= 0 * u.day))
+
+            charged = (
+                multiplier * np.sum(allocation)
+                + np.count_nonzero(allocation.value) * overhead
+            )
+
+            self.assertLessEqual(
+                charged.to_value(u.day),
+                budget.to_value(u.day) + 1e-9,
+            )
+
+            self.assertTrue(
+                np.all(allocation * multiplier <= survey.OpticalSystem.intCutoff)
+            )
+
+        # Independently count detections from the native threshold matrices.
+        def exact_yield(allocation):
+            counts = np.zeros(3, dtype=int)
+
+            for i, matrix in enumerate(matrices):
+                counts += np.sum(
+                    np.isfinite(matrix) & (matrix <= allocation[i]),
+                    axis=1,
+                )
+
+            return np.mean(counts)
+
+        self.assertGreater(exact_yield(initial), 0.0)
+
+        self.assertGreaterEqual(
+            exact_yield(optimized),
+            exact_yield(initial),
+        )
+
+        statistics = comp.get_ppop_detection_statistics(
+            optimized,
+            tl,
+            indices,
+            mode,
+            continuous=False,
+        )
+
+        self.assertAlmostEqual(
+            np.sum(statistics["expected_detections"]),
+            exact_yield(optimized),
+        )
+
+        # No new targets may enter the fixed candidate subset.
+        np.testing.assert_array_equal(
+            optimized[initial.value == 0].value,
+            0.0,
+        )
+
+        # Optimization must not advance mission time or execute observations.
+        self.assertEqual(
+            survey.TimeKeeping.currentTimeNorm,
+            0.0 * u.day,
+        )
+
+        self.assertEqual(survey.DRM, [])
+
+        self.assertIsNone(
+            comp._continuous_completeness_config,
+        )
+
     def test_full_life_mission_local_zodi_coordinates(self):
         """Evaluate time-dependent coordinates using actual mission modules."""
         specs = make_full_life_mission_specs(self)
