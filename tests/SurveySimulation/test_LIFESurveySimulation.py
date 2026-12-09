@@ -465,6 +465,78 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
         return survey, mode
 
+    def test_life_bilp_initialization(self):
+        """Verify optimal fixed-time allocation including overhead."""
+        sim = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        mode = {
+            "timeMultiplier": 2.0,
+            "syst": {"ohTime": 0.5 * u.h},
+        }
+
+        sim.TargetList = SimpleNamespace(
+            nStars=8,
+            int_tmin=np.array([4.0, 3.0, 2.0, np.nan, np.inf, 0.0, 1.0, 20.0]) * u.h,
+            filter_mode=mode,
+        )
+
+        sim.OpticalSystem = SimpleNamespace(
+            intCutoff=10 * u.h,
+        )
+
+        sim.Observatory = SimpleNamespace(
+            settlingTime=0.5 * u.h,
+        )
+
+        sim.Completeness = Mock()
+        sim.Completeness.get_ppop_detection_statistics.return_value = {
+            "expected_detections": np.array([0.9, 0.7, 0.6, 0.0]),
+        }
+
+        allocation = sim.initialize_life_bilp(
+            12 * u.h,
+            mode,
+        )
+
+        np.testing.assert_allclose(
+            allocation.to_value(u.h),
+            [0.0, 3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+
+        args = sim.Completeness.get_ppop_detection_statistics.call_args.args
+
+        np.testing.assert_array_equal(args[2], [0, 1, 2, 6])
+
+        self.assertFalse(
+            sim.Completeness.get_ppop_detection_statistics.call_args.kwargs[
+                "continuous"
+            ]
+        )
+
+        charged_time = 2 * np.sum(allocation) + np.count_nonzero(allocation.value) * u.h
+
+        self.assertAlmostEqual(charged_time.to_value(u.h), 12.0)
+
+        sim.Completeness.reset_mock()
+
+        empty = sim.initialize_life_bilp(
+            0 * u.h,
+            mode,
+        )
+
+        np.testing.assert_array_equal(empty.value, np.zeros(8))
+
+        sim.Completeness.get_ppop_detection_statistics.assert_not_called()
+
+        with self.assertRaises(ValueError):
+            sim.initialize_life_bilp(-1 * u.h, mode)
+
+        with self.assertRaises(TypeError):
+            sim.initialize_life_bilp(12, mode)
+
+        with self.assertRaises(ValueError):
+            sim.initialize_life_bilp(12 * u.h, dict(mode))
+
     def test_calc_targ_intTime_reference(self):
         """Reuse physical reference times with correct target indexing."""
         survey, mode = self._make_life_scheduler()

@@ -3,6 +3,7 @@
 import astropy.units as u
 import numpy as np
 from astropy.coordinates import BarycentricMeanEcliptic
+from ortools.linear_solver import pywraplp
 
 from EXOSIMS.Prototypes.SurveySimulation import SurveySimulation
 
@@ -593,6 +594,137 @@ class LIFESurveySimulation(SurveySimulation):
             raise RuntimeError("LIFE mission-time advancement made no progress.")
 
         return True
+
+    def initialize_life_bilp(self, budget, mode):
+        """Select a fixed-exposure LIFE target subset using BILP.
+
+        Args:
+            budget (astropy.units.Quantity):
+                Total available observing time, including overhead.
+            mode (dict):
+                LIFE reference detection observing mode.
+
+        Returns:
+            astropy.units.Quantity:
+                Initial science integration times in days, with zero
+                assigned to unselected targets.
+
+        Notes:
+            Adapted from the fixed-time BILP initialization in the
+            conventional EXOSIMS SLSQPScheduler. Uses exact expected
+            planet counts from the independent planning population.
+
+            This is a static allocation, not a chronological schedule.
+        """
+        TL = self.TargetList
+        OS = self.OpticalSystem
+        Obs = self.Observatory
+
+        if mode is not TL.filter_mode:
+            raise ValueError("BILP requires the LIFE reference observing mode.")
+
+        if not isinstance(budget, u.Quantity):
+            raise TypeError("budget must be a time Quantity.")
+
+        total = np.asarray(budget.to_value(u.day), dtype=float)
+
+        if total.ndim != 0 or not np.isfinite(total) or total < 0:
+            raise ValueError("budget must be finite, nonnegative and scalar.")
+
+        overhead = (Obs.settlingTime + mode["syst"]["ohTime"]).to_value(u.day)
+
+        multiplier = float(mode["timeMultiplier"])
+
+        if not np.isfinite(overhead) or overhead < 0:
+            raise ValueError("Observation overhead must be finite and nonnegative.")
+
+        if not np.isfinite(multiplier) or multiplier < 1:
+            raise ValueError("timeMultiplier must be finite and at least one.")
+
+        times = np.asarray(TL.int_tmin.to_value(u.day), dtype=float)
+
+        if times.shape != (TL.nStars,):
+            raise ValueError("Reference integration times must match the target list.")
+
+        allocation = np.zeros(TL.nStars)
+        costs = times * multiplier + overhead
+        cutoff = OS.intCutoff.to_value(u.day)
+
+        valid = (
+            np.isfinite(times)
+            & (times > 0)
+            & (times * multiplier <= cutoff)
+            & (costs <= total)
+        )
+
+        sInds = np.flatnonzero(valid)
+
+        if sInds.size == 0:
+            return allocation * u.day
+
+        statistics = self.Completeness.get_ppop_detection_statistics(
+            times[sInds] * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
+
+        rewards = np.asarray(
+            statistics["expected_detections"],
+            dtype=float,
+        )
+
+        if (
+            rewards.shape != sInds.shape
+            or np.any(~np.isfinite(rewards))
+            or np.any(rewards < 0)
+        ):
+            raise ValueError("Invalid LIFE expected detection counts.")
+
+        productive = rewards > 0
+        sInds = sInds[productive]
+        rewards = rewards[productive]
+
+        if sInds.size == 0:
+            return allocation * u.day
+
+        solver = pywraplp.Solver(
+            "LIFEBILP",
+            pywraplp.Solver.CBC_MIXED_INTEGER_PROGRAMMING,
+        )
+
+        variables = [solver.IntVar(0, 1, f"x{index}") for index in sInds]
+
+        constraint = solver.Constraint(
+            0.0,
+            float(total),
+        )
+
+        objective = solver.Objective()
+
+        for variable, index, reward in zip(variables, sInds, rewards):
+            constraint.SetCoefficient(variable, float(costs[index]))
+            objective.SetCoefficient(variable, float(reward))
+
+        objective.SetMaximization()
+        solver.SetTimeLimit(5 * 60 * 1000)
+
+        status = solver.Solve()
+
+        if status != pywraplp.Solver.OPTIMAL:
+            raise RuntimeError("LIFE BILP did not establish an optimal solution.")
+
+        selected = np.array([variable.solution_value() > 0.5 for variable in variables])
+
+        selected_indices = sInds[selected]
+
+        if np.sum(costs[selected_indices]) > total + 1e-10:
+            raise RuntimeError("LIFE BILP exceeded the observing budget.")
+
+        allocation[selected_indices] = times[selected_indices]
+
+        return allocation * u.day
 
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
