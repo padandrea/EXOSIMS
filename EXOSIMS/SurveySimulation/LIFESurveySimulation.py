@@ -3,6 +3,7 @@
 import astropy.units as u
 import numpy as np
 from astropy.coordinates import BarycentricMeanEcliptic
+from astropy.time import Time
 from ortools.linear_solver import pywraplp
 from scipy.optimize import minimize
 
@@ -1198,6 +1199,66 @@ class LIFESurveySimulation(SurveySimulation):
         ):
             raise ValueError("Invalid LIFE keepout grid.")
 
+        mission_end = min(
+            TK.missionLife.to_value(u.day),
+            TK.OBendTimes[0].to_value(u.day),
+        )
+
+        if grid[-1] < mission_end - 1e-9:
+            endpoint = TK.missionStart + np.array([mission_end]) * u.day
+
+            systems = {
+                m["syst"]["name"]: m["syst"]
+                for m in self.OpticalSystem.observingModes
+            }
+
+            names = list(self.koMaps)
+            keys = (
+                "koAngles_Sun",
+                "koAngles_Moon",
+                "koAngles_Earth",
+                "koAngles_Small",
+            )
+
+            koangles = np.asarray(
+                [[systems[name][key] for key in keys] for name in names]
+            )
+
+            obs = self.Observatory
+
+            # Use the native direct ephemeris path at the endpoint
+            # to avoid the known Earth interpolation boundary bug.
+            previous = obs.has_earth_pos_interp
+            obs.has_earth_pos_interp = False
+
+            try:
+                endpoint_map = obs.keepout(
+                    TL,
+                    np.arange(TL.nStars),
+                    endpoint,
+                    koangles,
+                )
+            finally:
+                obs.has_earth_pos_interp = previous
+
+            for i, name in enumerate(names):
+                self.koMaps[name] = np.concatenate(
+                    (self.koMaps[name], endpoint_map[i]),
+                    axis=1,
+                )
+
+            self.koTimes = Time(
+                np.concatenate(
+                    (self.koTimes.tai.mjd, endpoint.tai.mjd)
+                ),
+                format="mjd",
+                scale="tai",
+            )
+
+            self.koTimes_mjd = self.koTimes.mjd
+            grid = (self.koTimes - TK.missionStart).to_value(u.day)
+            visible = self.koMaps[mode["syst"]["name"]]
+
         # First unavailable sample at or after every grid point.
         next_bad = np.minimum.accumulate(
             np.where(
@@ -1250,11 +1311,7 @@ class LIFESurveySimulation(SurveySimulation):
             "cutoff": cutoff,
             "grid": grid,
             "next_bad": next_bad,
-            "end": min(
-                TK.missionLife.to_value(u.day),
-                TK.OBendTimes[0].to_value(u.day),
-                grid[-1],
-            ),
+            "end": mission_end,
             "options": options,
         }
 

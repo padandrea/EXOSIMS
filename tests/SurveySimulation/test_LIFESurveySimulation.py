@@ -776,6 +776,81 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 dict(mode),
             )
 
+    def test_life_lookahead_mission_endpoint(self):
+        """Use the full mission budget without bypassing keepout."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        for key in (
+            "koAngles_Sun",
+            "koAngles_Moon",
+            "koAngles_Earth",
+            "koAngles_Small",
+        ):
+            mode["syst"][key] = [0.0, 180.0]
+
+        mode["syst"]["koAngles_Sun"] = [95.0, 135.0]
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 50.0 * u.hour
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([50.0]) * u.hour
+
+        grid = np.array([0.0, 12.0, 24.0, 36.0, 48.0])
+
+        survey.koTimes = tk.missionStart + grid * u.hour
+        survey.koMaps["nuller"] = np.ones((4, 5), dtype=bool)
+
+        survey.Observatory.has_earth_pos_interp = True
+
+        survey.Observatory.keepout = Mock(
+            return_value=np.array(
+                [[[True], [False], [True], [True]]],
+                dtype=bool,
+            )
+        )
+
+        matrices = [
+            np.array([[49.0]]) * u.hour,
+            np.array([[49.0]]) * u.hour,
+            np.array([[51.0]]) * u.hour,
+            np.empty((1, 0)) * u.hour,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        survey.configure_life_lookahead(depth=1)
+
+        config = survey._life_lookahead_config
+
+        self.assertAlmostEqual(config["end"] * 24.0, 50.0)
+
+        np.testing.assert_allclose(
+            config["grid"] * 24.0,
+            [0.0, 12.0, 24.0, 36.0, 48.0, 50.0],
+            rtol=0,
+            atol=1e-7,
+        )
+
+        actions = survey._life_lookahead_actions(
+            0.0,
+            frozenset(),
+        )
+
+        self.assertEqual({action[0] for action in actions}, {0})
+
+        self.assertTrue(survey.Observatory.has_earth_pos_interp)
+
+        survey.configure_life_lookahead(depth=1)
+
+        survey.Observatory.keepout.assert_called_once()
+
     def test_life_lookahead_closing_visibility_window(self):
         """Verify that lookahead can preserve a closing visibility window."""
         survey, mode = self._make_life_scheduler()
