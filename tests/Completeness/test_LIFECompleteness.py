@@ -791,6 +791,118 @@ class TestLIFECompleteness(unittest.TestCase):
 
             self.assertEqual(evaluator.call_count, 5)
 
+    def test_continuous_completeness_curves(self):
+        """Check inclusive knots, monotonicity, normalization and derivatives."""
+        curves = LIFECompleteness._fit_detection_curves(self.times, 4 * 3600, 8)
+        edges = np.linspace(0, 4 * 3600, 9)
+        grid = np.linspace(0, 4 * 3600, 1001)
+        for name, (curve, derivative) in curves.items():
+            exact = [
+                LIFECompleteness.detection_statistics(self.times, t * u.s)[name]
+                for t in edges
+            ]
+            np.testing.assert_allclose(curve(edges), exact, atol=1e-12)
+            self.assertTrue(np.all(np.diff(curve(grid)) >= -1e-12))
+            self.assertTrue(np.all(derivative(grid) >= -1e-12))
+            middle = (edges[1:] + edges[:-1]) / 2
+            numerical = (curve(middle + 0.01) - curve(middle - 0.01)) / 0.02
+            np.testing.assert_allclose(derivative(middle), numerical, atol=1e-11)
+        self.assertEqual(curves["expected_detections"][0](edges[-1]), 1.25)
+        self.assertEqual(curves["probability_at_least_one"][0](edges[-1]), 0.5)
+
+    def test_continuous_empty_and_unreachable_populations(self):
+        """Empty systems and thresholds beyond the horizon contribute zero."""
+        for times in (
+            np.empty((4, 0)) * u.s,
+            np.full((4, 2), np.inf) * u.s,
+            np.full((4, 2), 100.0) * u.s,
+        ):
+            with self.subTest(shape=times.shape):
+                curves = LIFECompleteness._fit_detection_curves(times, 10.0, 4)
+                for curve, derivative in curves.values():
+                    np.testing.assert_array_equal(curve([0, 5, 10]), 0.0)
+                    np.testing.assert_array_equal(derivative([0, 5, 10]), 0.0)
+
+    def test_continuous_completeness_interfaces(self):
+        """Opt-in values and derivatives use identical curves and physical cache."""
+        comp, tl, mode = self.make_ppop_detection_case()
+        with patch.object(
+            comp, "get_ppop_detection_times", return_value=self.times
+        ) as evaluator:
+            args = (tl, [1], None, None, None, mode)
+            exact = comp.comp_per_intTime(0.75 * u.h, *args)
+            np.testing.assert_allclose(exact, [0.25])
+            with self.assertRaises(NotImplementedError):
+                comp.dcomp_dt(0.75 * u.h, *args)
+            comp.configure_continuous_completeness(4 * u.h, n_bins=8)
+            actual = comp.comp_per_intTime(0.75 * u.h, *args)
+            gradient = comp.dcomp_dt(0.75 * u.h, *args)
+            delta = 0.01 * u.s
+            numerical = (
+                comp.comp_per_intTime(0.75 * u.h + delta, *args)
+                - comp.comp_per_intTime(0.75 * u.h - delta, *args)
+            ) / (2 * delta)
+            np.testing.assert_allclose(
+                gradient.to_value(1 / u.s), numerical.to_value(1 / u.s), atol=1e-11
+            )
+            stats = comp.get_ppop_detection_statistics(
+                0.75 * u.h, tl, [1], mode, continuous=True
+            )
+            np.testing.assert_allclose(actual, stats["probability_at_least_one"])
+            np.testing.assert_allclose(
+                gradient.to_value(1 / u.s),
+                stats["d_probability_at_least_one_dt"].to_value(1 / u.s),
+            )
+            np.testing.assert_allclose(
+                comp.get_ppop_detection_statistics(0.75 * u.h, tl, [1], mode)[
+                    "probability_at_least_one"
+                ],
+                exact,
+            )
+            self.assertEqual(evaluator.call_count, 1)
+            self.assertEqual(len(comp._ppop_continuous_cache), 1)
+            with self.assertRaises(ValueError):
+                comp.comp_per_intTime(5 * u.h, *args)
+            with self.assertRaises(NotImplementedError):
+                comp.dcomp_dt(1 * u.h, *args, TK=object())
+            comp.clear_ppop_detection_cache()
+            self.assertEqual(len(comp._ppop_continuous_cache), 0)
+            comp.comp_per_intTime(1 * u.h, *args)
+            self.assertEqual(evaluator.call_count, 2)
+            comp.configure_continuous_completeness(None)
+            np.testing.assert_allclose(comp.comp_per_intTime(0.75 * u.h, *args), exact)
+            self.assertEqual(evaluator.call_count, 2)
+            with self.assertRaises(NotImplementedError):
+                comp.dcomp_dt(1 * u.h, *args)
+
+    def test_continuous_configuration_and_vector_inputs(self):
+        """Validate study settings and standard vector/broadcasting contracts."""
+        comp, tl, mode = self.make_ppop_detection_case()
+        for horizon in (0 * u.s, -1 * u.s, np.inf * u.s, [1, 2] * u.s):
+            with self.subTest(horizon=horizon):
+                with self.assertRaises(ValueError):
+                    comp.configure_continuous_completeness(horizon)
+        with self.assertRaises(TypeError):
+            comp.configure_continuous_completeness(1)
+        for bins in (0, -1, 1.5, True):
+            with self.subTest(bins=bins):
+                with self.assertRaises(ValueError):
+                    comp.configure_continuous_completeness(4 * u.h, bins)
+        comp.configure_continuous_completeness(4 * u.h, 8)
+        with patch.object(comp, "get_ppop_detection_times", return_value=self.times):
+            stats = comp.get_ppop_detection_statistics(
+                [0, 4] * u.h, tl, [1, 1], mode, continuous=True
+            )
+            np.testing.assert_allclose(stats["expected_detections"], [0, 1.25])
+            np.testing.assert_allclose(stats["probability_at_least_one"], [0, 0.5])
+            self.assertEqual(stats["d_expected_detections_dt"].shape, (2,))
+            empty = comp.get_ppop_detection_statistics(
+                1 * u.h, tl, [], mode, continuous=True
+            )
+            self.assertEqual(empty["d_probability_at_least_one_dt"].shape, (0,))
+            comp.configure_continuous_completeness(4 * u.h, 16)
+            self.assertEqual(len(comp._ppop_continuous_cache), 0)
+
     def test_ppop_completeness_input_validation(self):
         """Reject invalid budgets, target indices and unsupported overrides."""
         comp, tl, mode = self.make_ppop_detection_case()

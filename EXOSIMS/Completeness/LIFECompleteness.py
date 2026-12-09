@@ -2,6 +2,7 @@
 
 import astropy.units as u
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 
 from EXOSIMS.Prototypes.Completeness import Completeness
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
@@ -451,6 +452,61 @@ class LIFECompleteness(Completeness):
             1 * u.s,
         )
 
+    def configure_continuous_completeness(self, max_time=None, n_bins=400):
+        """Opt in to fixed-reference PCHIP completeness for an explicit horizon.
+
+        max_time is a positive scalar time Quantity. Pass None to restore the
+        discrete interface. Curves are constructed on n_bins uniform time
+        intervals, including zero and max_time. Requests outside that horizon
+        are rejected rather than extrapolated. This is a runtime study setting,
+        not an observing-mode or serialized mission specification.
+        """
+        if max_time is None:
+            self._continuous_completeness_config = None
+        else:
+            if not isinstance(max_time, u.Quantity):
+                raise TypeError("max_time must be a time Quantity.")
+            seconds = np.asarray(max_time.to_value(u.s), dtype=float)
+            if seconds.ndim != 0 or not np.isfinite(seconds) or seconds <= 0:
+                raise ValueError("max_time must be finite, positive and scalar.")
+            if (
+                isinstance(n_bins, (bool, np.bool_))
+                or not isinstance(n_bins, (int, np.integer))
+                or n_bins < 1
+            ):
+                raise ValueError("n_bins must be a positive integer.")
+            self._continuous_completeness_config = (float(seconds), int(n_bins))
+        self._ppop_continuous_cache = {}
+
+    @staticmethod
+    def _fit_detection_curves(detection_times, max_seconds, n_bins):
+        """Fit expected count and at-least-one CDFs from the same population.
+
+        Empty and unreachable systems remain in the universe denominator.
+        All planets contribute to E; only the earliest threshold in each
+        universe contributes to per-target P. No independence assumption.
+        """
+        times = np.asarray(detection_times.to_value(u.s), dtype=float)
+        if times.ndim != 2 or times.shape[0] == 0:
+            raise ValueError("Detection times require a nonempty universe axis.")
+        if np.any(np.isnan(times) | np.isneginf(times) | (times <= 0)):
+            raise ValueError("Detection times must be positive or positive infinity.")
+        edges = np.linspace(0.0, max_seconds, n_bins + 1)
+        if np.any(np.diff(edges) <= 0):
+            raise ValueError("Completeness grid must be strictly increasing.")
+        n_universes = times.shape[0]
+        first = np.min(times, axis=1, initial=np.inf)
+        curves = {}
+        for name, thresholds in (
+            ("expected_detections", times.ravel()),
+            ("probability_at_least_one", first),
+        ):
+            finite = np.sort(thresholds[np.isfinite(thresholds)])
+            cumulative = np.searchsorted(finite, edges, side="right") / n_universes
+            curve = PchipInterpolator(edges, cumulative, extrapolate=False)
+            curves[name] = (curve, curve.derivative())
+        return curves
+
     def clear_ppop_detection_cache(self):
         """Clear cached population detection times.
 
@@ -458,9 +514,12 @@ class LIFECompleteness(Completeness):
         or physical models when those objects have been changed in place.
         """
         self._ppop_detection_cache = {}
+        self._ppop_continuous_cache = {}
         self._ppop_detection_cache_scope = None
 
-    def get_ppop_detection_statistics(self, intTimes, TL, sInds, mode):
+    def get_ppop_detection_statistics(
+        self, intTimes, TL, sInds, mode, *, continuous=False
+    ):
         """Calculate population detection statistics for requested targets.
 
         Args:
@@ -474,11 +533,17 @@ class LIFECompleteness(Completeness):
                 Filtered EXOSIMS target-star indices.
             mode (dict):
                 EXOSIMS observing-mode configuration.
+            continuous (bool):
+                Use continuous interpolated detection statistics.
+                Defaults to False.
 
         Returns:
             dict:
                 Arrays named expected_detections and probability_at_least_one,
-                each with shape (n_targets,).
+                each with shape (n_targets,). With continuous=True, returns
+                interpolated values and d_expected_detections_dt and
+                d_probability_at_least_one_dt as Quantities in 1/s. The default
+                remains exact empirical counting.
 
         Notes:
             Detection times are reused for unchanged reference observing
@@ -514,11 +579,28 @@ class LIFECompleteness(Completeness):
         expected = np.empty(indices.size, dtype=float)
         probability = np.empty(indices.size, dtype=float)
 
+        result = {
+            "expected_detections": expected,
+            "probability_at_least_one": probability,
+        }
+        if continuous:
+            config = getattr(self, "_continuous_completeness_config", None)
+            if config is None:
+                raise NotImplementedError(
+                    "Configure continuous LIFE completeness first."
+                )
+            max_seconds, n_bins = config
+            if np.any(seconds > max_seconds):
+                raise ValueError(
+                    "Integration time exceeds the continuous completeness horizon."
+                )
+            expected_derivative = np.empty(indices.size, dtype=float)
+            probability_derivative = np.empty(indices.size, dtype=float)
         if indices.size == 0:
-            return {
-                "expected_detections": expected,
-                "probability_at_least_one": probability,
-            }
+            if continuous:
+                result["d_expected_detections_dt"] = expected_derivative / u.s
+                result["d_probability_at_least_one_dt"] = probability_derivative / u.s
+            return result
 
         scope = (
             TL,
@@ -568,18 +650,30 @@ class LIFECompleteness(Completeness):
                     mode,
                 )
 
-            statistics = self.detection_statistics(
-                self._ppop_detection_cache[key],
-                integration_time * u.s,
-            )
+            if continuous:
+                if key not in self._ppop_continuous_cache:
+                    self._ppop_continuous_cache[key] = self._fit_detection_curves(
+                        self._ppop_detection_cache[key], max_seconds, n_bins
+                    )
+                curves = self._ppop_continuous_cache[key]
+                e_curve, e_derivative = curves["expected_detections"]
+                p_curve, p_derivative = curves["probability_at_least_one"]
+                expected[index] = e_curve(integration_time)
+                probability[index] = p_curve(integration_time)
+                expected_derivative[index] = e_derivative(integration_time)
+                probability_derivative[index] = p_derivative(integration_time)
+            else:
+                statistics = self.detection_statistics(
+                    self._ppop_detection_cache[key],
+                    integration_time * u.s,
+                )
+                expected[index] = statistics["expected_detections"]
+                probability[index] = statistics["probability_at_least_one"]
 
-            expected[index] = statistics["expected_detections"]
-            probability[index] = statistics["probability_at_least_one"]
-
-        return {
-            "expected_detections": expected,
-            "probability_at_least_one": probability,
-        }
+        if continuous:
+            result["d_expected_detections_dt"] = expected_derivative / u.s
+            result["d_probability_at_least_one_dt"] = probability_derivative / u.s
+        return result
 
     def target_completeness(self, TL):
         """Calculate nominal single-visit LIFE completeness.
@@ -635,6 +729,8 @@ class LIFECompleteness(Completeness):
     ):
         """Calculate LIFE completeness under fixed reference conditions.
 
+        Exact by default; uses PCHIP after configure_continuous_completeness.
+
         Args:
             intTimes (astropy.units.Quantity):
                 Integration time, scalar or one value per target.
@@ -681,6 +777,8 @@ class LIFECompleteness(Completeness):
             TL,
             sInds,
             mode,
+            continuous=getattr(self, "_continuous_completeness_config", None)
+            is not None,
         )
 
         return statistics["probability_at_least_one"]
@@ -737,36 +835,20 @@ class LIFECompleteness(Completeness):
         C_sp=None,
         TK=None,
     ):
-        """Require a physical time-dependent LIFE completeness model.
+        """Return the derivative of opt-in fixed-reference LIFE completeness.
 
-        Args:
-            intTimes (astropy.units.Quantity):
-                Integration time, scalar or one value per target.
-            TL (TargetList):
-                Target list supplying stellar properties.
-            sInds (array-like):
-                Indices of target stars.
-            fZ (astropy.units.Quantity or None):
-                Local-zodi input supplied to the rate provider, in 1/arcsec2 when
-                specified.
-            JEZ (astropy.units.Quantity or None):
-                Exozodi intensity input to the rate provider, in photon / (s m2 arcsec2)
-                when specified.
-            WA (astropy.units.Quantity):
-                Planet angular separation from the host star.
-            mode (dict):
-                EXOSIMS observing-mode configuration.
-            C_b (astropy.units.Quantity or None):
-                Optional cached background rate.
-            C_sp (astropy.units.Quantity or None):
-                Optional cached systematic rate.
-            TK (TimeKeeping or None):
-                Optional mission-time context.
-
-        Raises:
-            NotImplementedError:
-                The LIFE-specific implementation is not available.
+        Returns an Astropy Quantity in 1/s, using the same PCHIP probability
+        curve as comp_per_intTime. The discrete default has no continuous
+        derivative. Mission-time context and scalar overrides remain unsupported.
         """
-        raise NotImplementedError(
-            "LIFE completeness time derivatives are not implemented."
+        if getattr(self, "_continuous_completeness_config", None) is None:
+            raise NotImplementedError("Configure continuous LIFE completeness first.")
+        if C_b is not None or C_sp is not None or TK is not None:
+            raise NotImplementedError(
+                "LIFE completeness currently supports fixed reference "
+                "conditions without mission-time or scalar noise overrides."
+            )
+        statistics = self.get_ppop_detection_statistics(
+            intTimes, TL, sInds, mode, continuous=True
         )
+        return statistics["d_probability_at_least_one_dt"]
