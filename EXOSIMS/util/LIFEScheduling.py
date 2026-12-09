@@ -54,6 +54,194 @@ def mission_reward(counts, objective="E", covered=None):
 
 
 # ============================================================
+# LIFEsimFT Greedy - E/P allocation
+# ============================================================
+
+def allocate_greedy(
+    matrices,
+    budget,
+    objective="E",
+    overhead=0.0,
+    multiplier=1.0,
+    cutoff=np.inf,
+    star_ids=None,
+):
+    """Allocate observing time using the original LIFEsimFT Greedy rule.
+
+    Adapted from lifesimft.optimization.greedy_optimize at 4c4e813c.
+
+    Each matrix contains detection thresholds for aligned planning
+    universes and one target. All time arguments must use the same
+    unit; chronological EXOSIMS scheduling uses days.
+
+    Overhead is charged once per selected target. Subsequent increases
+    in exposure incur only the additional multiplied science time.
+
+    Returns science integration times in target-list order.
+    Visibility and chronological dispatch are handled separately.
+    """
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
+    if not np.isfinite(budget) or budget < 0:
+        raise ValueError("Invalid Greedy budget.")
+
+    if not np.isfinite(overhead) or overhead < 0:
+        raise ValueError("Invalid Greedy overhead.")
+
+    if not np.isfinite(multiplier) or multiplier < 1:
+        raise ValueError("Invalid Greedy multiplier.")
+
+    if np.isnan(cutoff) or cutoff <= 0:
+        raise ValueError("Invalid Greedy exposure cutoff.")
+
+    matrices = tuple(matrices)
+    n = len(matrices)
+
+    if not n:
+        raise ValueError("At least one target is required.")
+
+    if star_ids is None:
+        star_ids = np.arange(n)
+
+    star_ids = np.asarray(star_ids)
+
+    if star_ids.shape != (n,) or np.unique(star_ids).size != n:
+        raise ValueError("Invalid Greedy star identifiers.")
+
+    order = np.argsort(star_ids)
+    options = []
+    n_universes = None
+
+    for matrix in matrices:
+        matrix = np.asarray(matrix, dtype=float)
+
+        if matrix.ndim != 2 or matrix.shape[0] == 0:
+            raise ValueError("Invalid Greedy detection-time matrix.")
+
+        if np.any(np.isnan(matrix) | (matrix <= 0)):
+            raise ValueError("Detection thresholds must be positive.")
+
+        if n_universes is None:
+            n_universes = matrix.shape[0]
+
+        if matrix.shape[0] != n_universes:
+            raise ValueError("Planning universes are not aligned.")
+
+        finite = matrix[
+            np.isfinite(matrix) & (matrix <= cutoff)
+        ]
+
+        times, counts = np.unique(finite, return_counts=True)
+
+        first = np.min(matrix, axis=1, initial=np.inf)
+
+        options.append((times, np.cumsum(counts), first))
+
+    allocation = np.zeros(n)
+    covered = np.zeros(n_universes, dtype=bool)
+
+    while True:
+        used = (
+            multiplier * np.sum(allocation)
+            + overhead * np.count_nonzero(allocation)
+        )
+
+        remaining = budget - used
+
+        best_key = None
+        best_star = None
+        best_time = None
+
+        for i in order:
+            times, cumulative, first = options[i]
+            old = allocation[i]
+
+            costs = multiplier * (times - old)
+
+            if old == 0:
+                costs = costs + overhead
+
+            eligible = (times > old) & (costs <= remaining)
+
+            if not np.any(eligible):
+                continue
+
+            previous = np.searchsorted(
+                times, old, side="right"
+            )
+
+            old_count = (
+                cumulative[previous - 1] if previous else 0
+            )
+
+            candidate_times = times[eligible]
+            cost = costs[eligible]
+
+            e_gain = cumulative[eligible] - old_count
+
+            if objective == "P":
+                uncovered = np.sort(first[~covered])
+
+                p_gain = np.searchsorted(
+                    uncovered,
+                    candidate_times,
+                    side="right",
+                )
+
+                # Preserve the original E fallback when P cannot improve.
+                priority = (p_gain > 0).astype(int)
+                gain = np.where(p_gain > 0, p_gain, e_gain)
+
+            else:
+                priority = np.ones_like(e_gain)
+                gain = e_gain
+
+            rates = gain / cost
+
+            # Original tie-breaking:
+            # priority, efficiency, gain, smaller additional cost,
+            # smaller star ID, then smaller exposure threshold.
+            j = np.lexsort((
+                candidate_times,
+                cost,
+                -gain,
+                -rates,
+                -priority,
+            ))[0]
+
+            key = (
+                int(priority[j]),
+                float(rates[j]),
+                int(gain[j]),
+                -float(cost[j]),
+            )
+
+            if gain[j] > 0 and (
+                best_key is None or key > best_key
+            ):
+                best_key = key
+                best_star = i
+                best_time = candidate_times[j]
+
+        if best_star is None:
+            break
+
+        allocation[best_star] = best_time
+        covered |= options[best_star][2] <= best_time
+
+    used = (
+        multiplier * np.sum(allocation)
+        + overhead * np.count_nonzero(allocation)
+    )
+
+    if used > budget + 1e-9:
+        raise RuntimeError("Greedy exceeded its observing budget.")
+
+    return allocation
+
+
+# ============================================================
 # BILP - Initial allocation
 # ============================================================
 
