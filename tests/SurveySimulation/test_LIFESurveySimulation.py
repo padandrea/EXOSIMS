@@ -537,6 +537,104 @@ class TestLIFESurveySimulation(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.initialize_life_bilp(12 * u.h, dict(mode))
 
+    def test_life_expected_yield_objective(self):
+        """Validate the objective, gradient and time-unit conversion."""
+        sim = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        mode = {}
+
+        sim.TargetList = SimpleNamespace(
+            nStars=3,
+            filter_mode=mode,
+        )
+
+        weights = np.array([1.0, 2.0, 3.0])
+
+        def statistics(intTimes, TL, sInds, mode, *, continuous):
+            self.assertTrue(continuous)
+
+            days = intTimes.to_value(u.day)
+            w = weights[sInds]
+
+            return {
+                "expected_detections": w * (1.0 - np.exp(-days)),
+                "probability_at_least_one": 1.0 - np.exp(-days),
+                "d_expected_detections_dt": (w * np.exp(-days) / u.day).to(1 / u.s),
+            }
+
+        sim.Completeness = Mock()
+        sim.Completeness.get_ppop_detection_statistics.side_effect = statistics
+
+        t = np.array([0.5, 1.0, 2.0])
+        sInds = np.array([2, 0, 1])
+
+        objective, gradient = sim.life_expected_yield_objective(
+            t,
+            sInds,
+            mode,
+        )
+
+        w = weights[sInds]
+
+        self.assertAlmostEqual(
+            objective,
+            -np.sum(w * (1.0 - np.exp(-t))),
+        )
+
+        np.testing.assert_allclose(
+            gradient,
+            -w * np.exp(-t),
+        )
+
+        self.assertEqual(
+            sim.Completeness.get_ppop_detection_statistics.call_count,
+            1,
+        )
+
+        # Compare analytical and numerical derivatives.
+        step = 1e-6
+        numerical = np.zeros_like(t)
+
+        for i in range(t.size):
+            plus = t.copy()
+            minus = t.copy()
+
+            plus[i] += step
+            minus[i] -= step
+
+            f_plus, _ = sim.life_expected_yield_objective(plus, sInds, mode)
+
+            f_minus, _ = sim.life_expected_yield_objective(minus, sInds, mode)
+
+            numerical[i] = (f_plus - f_minus) / (2 * step)
+
+        np.testing.assert_allclose(
+            gradient,
+            numerical,
+            rtol=1e-7,
+            atol=1e-9,
+        )
+
+        # Preserve the derivative at zero integration time.
+        objective, gradient = sim.life_expected_yield_objective(
+            np.zeros(3),
+            sInds,
+            mode,
+        )
+
+        self.assertEqual(objective, 0.0)
+
+        np.testing.assert_allclose(
+            gradient,
+            -w,
+        )
+
+        with self.assertRaises(ValueError):
+            sim.life_expected_yield_objective(t[:2], sInds, mode)
+
+        with self.assertRaises(ValueError):
+            sim.life_expected_yield_objective(t, sInds, dict(mode))
+
     def test_calc_targ_intTime_reference(self):
         """Reuse physical reference times with correct target indexing."""
         survey, mode = self._make_life_scheduler()

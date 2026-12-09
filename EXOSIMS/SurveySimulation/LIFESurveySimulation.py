@@ -610,9 +610,9 @@ class LIFESurveySimulation(SurveySimulation):
                 assigned to unselected targets.
 
         Notes:
-            Adapted from the fixed-time BILP initialization in the
-            conventional EXOSIMS SLSQPScheduler. Uses exact expected
-            planet counts from the independent planning population.
+            Adapted from the fixed-time BILP initialization in
+            EXOSIMS SLSQPScheduler. Uses exact expected planet
+            counts from the independent planning population.
 
             This is a static allocation, not a chronological schedule.
         """
@@ -725,6 +725,69 @@ class LIFESurveySimulation(SurveySimulation):
         allocation[selected_indices] = times[selected_indices]
 
         return allocation * u.day
+
+    def life_expected_yield_objective(self, t, sInds, mode):
+        """Return the LIFE SLSQP objective and analytical Jacobian.
+
+        Args:
+            t (numpy.ndarray):
+                Science integration times in days, without units.
+            sInds (numpy.ndarray):
+                Target-star indices aligned with the integration times.
+            mode (dict):
+                LIFE reference detection observing mode.
+
+        Returns:
+            tuple:
+                Negative expected detection count and its gradient
+                with respect to integration times in days.
+
+        Notes:
+            Adapted from the EXOSIMS SLSQPScheduler
+            objective and Jacobian. Both are evaluated together to
+            avoid redundant completeness calculations.
+
+            Continuous completeness must be configured before use.
+            Zero-time targets are retained in the gradient.
+        """
+        TL = self.TargetList
+
+        if mode is not TL.filter_mode:
+            raise ValueError("SLSQP requires the LIFE reference observing mode.")
+
+        t = np.asarray(t, dtype=float)
+        sInds = np.asarray(sInds)
+
+        if t.ndim != 1 or t.shape != sInds.shape:
+            raise ValueError("Integration times must match the target indices.")
+
+        statistics = self.Completeness.get_ppop_detection_statistics(
+            t * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=True,
+        )
+
+        expected = np.asarray(
+            statistics["expected_detections"],
+            dtype=float,
+        )
+
+        derivative = np.asarray(
+            statistics["d_expected_detections_dt"].to_value(1 / u.day),
+            dtype=float,
+        )
+
+        if (
+            expected.shape != t.shape
+            or derivative.shape != t.shape
+            or np.any(~np.isfinite(expected))
+            or np.any(~np.isfinite(derivative))
+        ):
+            raise ValueError("Invalid continuous LIFE objective or gradient.")
+
+        return -float(np.sum(expected)), -derivative
 
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
