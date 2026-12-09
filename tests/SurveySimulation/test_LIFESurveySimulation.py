@@ -776,6 +776,191 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 dict(mode),
             )
 
+    def test_life_lookahead_closing_visibility_window(self):
+        """Verify that lookahead can preserve a closing visibility window."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 6.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([6.0]) * u.day
+
+        grid = np.arange(0.0, 6.25, 0.25)
+
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        visible = np.ones(
+            (4, grid.size),
+            dtype=bool,
+        )
+
+        # Star B becomes unavailable after day one.
+        visible[1, grid > 1.0] = False
+
+        survey.koMaps["nuller"] = visible
+
+        matrices = [
+            np.array([[2.0, 2.0, 2.0]]) * u.day,
+            np.array([[0.75]]) * u.day,
+            np.array([[3.0]]) * u.day,
+            np.empty((1, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        for depth, expected in ((1, 0), (3, 1), (5, 1)):
+            with self.subTest(depth=depth):
+                survey.configure_life_lookahead(
+                    depth=depth,
+                    beam_width=8,
+                )
+
+                action = survey._life_lookahead_search(
+                    0.0,
+                    frozenset(),
+                )
+
+                self.assertEqual(action[0], expected)
+
+                # Hypothetical search must not change mission state.
+                np.testing.assert_array_equal(
+                    survey.starVisits,
+                    np.zeros(4),
+                )
+
+                self.assertEqual(
+                    tk.currentTimeNorm,
+                    0.0 * u.day,
+                )
+
+        # The configured k=5 scheduler executes only its first decision.
+        _, sInd, exposure, slew = survey.next_target(
+            None,
+            mode,
+        )
+
+        self.assertEqual(sInd, 1)
+        self.assertAlmostEqual(exposure.to_value(u.day), 0.75)
+        self.assertEqual(slew, 0.0 * u.day)
+        self.assertEqual(survey.starVisits[1], 1)
+
+    def test_full_life_chronological_lookahead(self):
+        """Exercise chronological scheduling with native LIFE modules."""
+        specs = make_full_life_mission_specs(self)
+
+        specs.update(
+            forceStaticEphem=False,
+            missionStart=60634.0,
+            missionLife=(10.0 * u.day).to_value(u.year),
+            missionPortion=1.0,
+            ko_dtStep=1.0,
+            nokoMap=False,
+            nofZ=False,
+            seed=42,
+            cherryPickStars=["STAR_A", "STAR_B", "STAR_C"],
+        )
+
+        for depth in (1, 3, 5):
+            with self.subTest(depth=depth):
+                survey = LIFESurveySimulation(**deepcopy(specs))
+
+                survey.configure_life_lookahead(
+                    depth=depth,
+                    beam_width=8,
+                )
+
+                self.assertEqual(
+                    len(survey._life_lookahead_config["options"]),
+                    survey.TargetList.nStars,
+                )
+
+                survey.run_sim()
+
+                self.assertGreater(len(survey.DRM), 0)
+
+                self.assertTrue(np.all(survey.starVisits <= 1))
+
+                self.assertLessEqual(
+                    survey.TimeKeeping.currentTimeNorm,
+                    10.0 * u.day,
+                )
+
+                mode = survey.TargetList.filter_mode
+
+                overhead = survey.Observatory.settlingTime + mode["syst"]["ohTime"]
+
+                multiplier = mode["timeMultiplier"]
+                grid = survey.koTimes.tai.mjd
+
+                visible = survey.koMaps[mode["syst"]["name"]]
+
+                previous_end = 0.0 * u.day
+
+                for drm in survey.DRM:
+                    arrival = drm["arrival_time"]
+                    exposure = drm["det_time"]
+
+                    start = arrival + overhead
+                    end = start + multiplier * exposure
+
+                    self.assertGreaterEqual(
+                        arrival.to_value(u.day) + 1e-9,
+                        previous_end.to_value(u.day),
+                    )
+
+                    self.assertGreater(
+                        exposure,
+                        0.0 * u.day,
+                    )
+
+                    self.assertLessEqual(
+                        exposure * multiplier,
+                        survey.OpticalSystem.intCutoff,
+                    )
+
+                    start_mjd = (survey.TimeKeeping.missionStart + start).tai.mjd
+
+                    end_mjd = (survey.TimeKeeping.missionStart + end).tai.mjd
+
+                    self.assertGreaterEqual(
+                        start_mjd,
+                        grid[0],
+                    )
+
+                    self.assertLessEqual(
+                        end_mjd,
+                        grid[-1],
+                    )
+
+                    lo = max(
+                        np.searchsorted(grid, start_mjd) - 1,
+                        0,
+                    )
+
+                    hi = min(
+                        np.searchsorted(grid, end_mjd) + 1,
+                        grid.size,
+                    )
+
+                    self.assertTrue(
+                        np.all(
+                            visible[
+                                drm["star_ind"],
+                                lo:hi,
+                            ]
+                        )
+                    )
+
+                    previous_end = end
+
     def test_next_target_selection_bookkeeping(self):
         """Select a target without allocating observation time."""
         survey, mode = self._make_life_scheduler()

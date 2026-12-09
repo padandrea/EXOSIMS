@@ -81,6 +81,8 @@ class LIFESurveySimulation(SurveySimulation):
             # The newly selected universe is already initialized.
             rewindPlanets = False
 
+        self._life_lookahead_config = None
+
         return super().reset_sim(
             genNewPlanets=False,
             rewindPlanets=rewindPlanets,
@@ -479,6 +481,29 @@ class LIFESurveySimulation(SurveySimulation):
             Visibility is sampled using the existing keepout grid rather
             than continuously optimized observation start times.
         """
+        if getattr(self, "_life_lookahead_config", None) is not None:
+            if self.nVisitsMax <= 0:
+                return False
+
+            TK = self.TimeKeeping
+
+            now = float(TK.currentTimeNorm.to_value(u.day))
+
+            visited = frozenset(np.flatnonzero(self.starVisits > 0))
+
+            epoch, actions = self._life_future_actions(
+                now,
+                visited,
+            )
+
+            if not actions or epoch <= now:
+                return False
+
+            return TK.allocate_time(
+                (epoch - now) * u.day,
+                addExoplanetObsTime=self.defaultAddExoplanetObsTime,
+            )
+
         OS = self.OpticalSystem
         Obs = self.Observatory
         TK = self.TimeKeeping
@@ -943,6 +968,358 @@ class LIFESurveySimulation(SurveySimulation):
 
         return allocation
 
+    def configure_life_lookahead(self, depth=1, beam_width=8):
+        """Configure chronological expected-yield scheduling.
+
+        Depth one implements Greedy. Larger depths use beam search.
+
+        Candidate integration times are derived from the independent
+        planning population. All targets may enter the schedule.
+
+        Currently supports single-block missions with missionPortion=1.
+        Pass depth=None to restore the reference scheduling policy.
+        """
+        if depth is None:
+            self._life_lookahead_config = None
+            return
+
+        if depth not in (1, 3, 5):
+            raise ValueError("Lookahead depth must be 1, 3 or 5.")
+
+        if not isinstance(beam_width, int) or beam_width < 1:
+            raise ValueError("beam_width must be a positive integer.")
+
+        TL = self.TargetList
+        TK = self.TimeKeeping
+        mode = TL.filter_mode
+
+        if TK.missionPortion != 1.0 or len(TK.OBendTimes) != 1:
+            raise NotImplementedError(
+                "Lookahead requires one observing block and missionPortion=1."
+            )
+
+        if self.OpticalSystem.haveOcculter:
+            raise NotImplementedError("Occulter maneuvers are unsupported.")
+
+        overhead = float(
+            (self.Observatory.settlingTime + mode["syst"]["ohTime"]).to_value(u.day)
+        )
+
+        multiplier = float(mode["timeMultiplier"])
+
+        cutoff = self.OpticalSystem.intCutoff.to_value(u.day) / multiplier
+
+        if not np.isfinite(overhead) or overhead < 0:
+            raise ValueError("Invalid observation overhead.")
+
+        if not np.isfinite(multiplier) or multiplier < 1:
+            raise ValueError("Invalid observation time multiplier.")
+
+        grid = (self.koTimes - TK.missionStart).to_value(u.day)
+
+        visible = np.asarray(
+            self.koMaps[mode["syst"]["name"]],
+            dtype=bool,
+        )
+
+        if (
+            grid.size < 2
+            or np.any(np.diff(grid) <= 0)
+            or visible.shape != (TL.nStars, grid.size)
+        ):
+            raise ValueError("Invalid LIFE keepout grid.")
+
+        # First unavailable sample at or after every grid point.
+        next_bad = np.minimum.accumulate(
+            np.where(
+                visible,
+                grid.size,
+                np.arange(grid.size)[None, :],
+            )[:, ::-1],
+            axis=1,
+        )[:, ::-1]
+
+        options = []
+
+        for sInd in range(TL.nStars):
+            matrix = self.Completeness.get_ppop_detection_times(
+                TL,
+                sInd,
+                mode,
+            ).to_value(u.day)
+
+            if matrix.ndim != 2 or matrix.shape[0] == 0:
+                raise ValueError("Invalid planning detection-time matrix.")
+
+            finite = matrix[np.isfinite(matrix) & (matrix > 0)]
+
+            times, counts = np.unique(
+                finite,
+                return_counts=True,
+            )
+
+            # Small numerical margin for unit-conversion roundoff.
+            times = times + 1e-10
+
+            rewards = np.cumsum(counts) / matrix.shape[0]
+
+            valid = times <= cutoff
+
+            times = times[valid]
+            rewards = rewards[valid]
+
+            rates = rewards / (overhead + multiplier * times)
+
+            options.append((times, rewards, rates))
+
+        self._life_lookahead_config = {
+            "depth": depth,
+            "beam_width": beam_width,
+            "mode": mode,
+            "overhead": overhead,
+            "multiplier": multiplier,
+            "cutoff": cutoff,
+            "grid": grid,
+            "next_bad": next_bad,
+            "end": min(
+                TK.missionLife.to_value(u.day),
+                TK.OBendTimes[0].to_value(u.day),
+                grid[-1],
+            ),
+            "options": options,
+        }
+
+    def _life_lookahead_actions(self, now, visited):
+        """Return feasible target and exposure choices at a future epoch."""
+        config = self._life_lookahead_config
+
+        grid = config["grid"]
+        overhead = config["overhead"]
+        multiplier = config["multiplier"]
+
+        start = now + overhead
+
+        if start < grid[0] or start >= config["end"]:
+            return []
+
+        # Include the grid sample preceding the exposure start.
+        lo = max(
+            np.searchsorted(grid, start - 1e-9) - 1,
+            0,
+        )
+
+        last_good = config["next_bad"][:, lo] - 1
+
+        actions = []
+
+        for sInd, (times, rewards, rates) in enumerate(config["options"]):
+            if sInd in visited or last_good[sInd] < lo or times.size == 0:
+                continue
+
+            end = min(
+                config["end"],
+                grid[last_good[sInd]],
+            )
+
+            capacity = min(
+                config["cutoff"],
+                (end - start - 1e-9) / multiplier,
+            )
+
+            n = np.searchsorted(
+                times,
+                capacity,
+                side="right",
+            )
+
+            if n == 0:
+                continue
+
+            # Consider the most efficient exposure and the exposure
+            # with the highest feasible expected detection count.
+            best_rate = int(np.argmax(rates[:n]))
+
+            for j in sorted({best_rate, n - 1}):
+                exposure = float(times[j])
+                reward = float(rewards[j])
+                cost = overhead + multiplier * exposure
+
+                actions.append((sInd, exposure, cost, reward))
+
+        actions.sort(
+            key=lambda a: (
+                -a[3] / a[2],
+                -a[3],
+                a[0],
+                a[1],
+            )
+        )
+
+        return actions
+
+    def _life_future_actions(self, now, visited):
+        """Find the next feasible epoch, including forced waiting."""
+        actions = self._life_lookahead_actions(now, visited)
+
+        if actions:
+            return now, actions
+
+        config = self._life_lookahead_config
+
+        if not any(
+            i not in visited and option[0].size > 0
+            for i, option in enumerate(config["options"])
+        ):
+            return None, []
+
+        for epoch in config["grid"]:
+            if epoch <= now + 1e-9:
+                continue
+
+            if epoch >= config["end"]:
+                break
+
+            actions = self._life_lookahead_actions(
+                float(epoch),
+                visited,
+            )
+
+            if actions:
+                return float(epoch), actions
+
+        return None, []
+
+    def _life_lookahead_search(self, now, visited):
+        """Return the first action of a bounded lookahead search."""
+        config = self._life_lookahead_config
+
+        if not self._life_lookahead_actions(now, visited):
+            return None
+
+        # State: end time, visited targets, total reward, first action.
+        beam = [(now, frozenset(visited), 0.0, None)]
+
+        terminal = []
+
+        def rank(state):
+            end, _, reward, first = state
+
+            return (
+                -reward / (end - now),
+                -reward,
+                first[0],
+                first[1],
+            )
+
+        for _ in range(config["depth"]):
+            expanded = []
+
+            for current, used, reward, first in beam:
+                epoch, actions = self._life_future_actions(
+                    current,
+                    used,
+                )
+
+                if not actions:
+                    if first is not None:
+                        terminal.append((current, used, reward, first))
+
+                    continue
+
+                for action in actions[: config["beam_width"]]:
+                    sInd, _, cost, gain = action
+
+                    expanded.append(
+                        (
+                            epoch + cost,
+                            used | {sInd},
+                            reward + gain,
+                            action if first is None else first,
+                        )
+                    )
+
+            if not expanded:
+                beam = []
+                break
+
+            expanded.sort(key=rank)
+
+            beam = expanded[: config["beam_width"]]
+
+        candidates = beam + terminal
+
+        if not candidates:
+            return None
+
+        return min(candidates, key=rank)[3]
+
+    def _next_life_lookahead_target(self, mode):
+        """Execute the first scheduling decision."""
+        config = self._life_lookahead_config
+        TK = self.TimeKeeping
+
+        if mode is not config["mode"]:
+            raise ValueError("Lookahead observing mode changed.")
+
+        if self.nVisitsMax <= 0:
+            return {}, None, None, None
+
+        now = float(TK.currentTimeNorm.to_value(u.day))
+
+        visited = frozenset(np.flatnonzero(self.starVisits > 0))
+
+        action = self._life_lookahead_search(
+            now,
+            visited,
+        )
+
+        if action is None:
+            return {}, None, None, None
+
+        sInd, exposure, _, _ = action
+
+        intTime = exposure * u.day
+
+        max_time = min(
+            TK.get_ObsDetectionMaxIntTime(
+                self.Observatory,
+                mode,
+            )
+        )
+
+        if intTime > max_time:
+            raise RuntimeError("Lookahead exceeded the native time constraint.")
+
+        start = TK.currentTimeAbs + config["overhead"] * u.day
+
+        end = start + intTime * config["multiplier"]
+
+        start_mjd = np.full(
+            self.TargetList.nStars,
+            start.tai.mjd,
+        )
+
+        end_mjd = np.full(
+            self.TargetList.nStars,
+            end.tai.mjd,
+        )
+
+        valid = self.keepout_filter(
+            np.array([sInd]),
+            start_mjd,
+            end_mjd,
+            self.koMaps[mode["syst"]["name"]],
+        )
+
+        if valid.size != 1:
+            raise RuntimeError("Lookahead failed the native keepout check.")
+
+        self.starVisits[sInd] += 1
+
+        self.lastObsTimes[sInd] = TK.currentTimeNorm + config["overhead"] * u.day
+
+        return {}, sInd, intTime, 0.0 * u.day
+
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
 
@@ -1000,6 +1377,9 @@ class LIFESurveySimulation(SurveySimulation):
             Observations extending beyond the available keepout-map
             samples are conservatively rejected.
         """
+        if getattr(self, "_life_lookahead_config", None) is not None:
+            return self._next_life_lookahead_target(mode)
+
         OS = self.OpticalSystem
         TL = self.TargetList
         Obs = self.Observatory
