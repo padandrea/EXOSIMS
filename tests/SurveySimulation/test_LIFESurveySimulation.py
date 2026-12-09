@@ -635,6 +635,114 @@ class TestLIFESurveySimulation(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.life_expected_yield_objective(t, sInds, dict(mode))
 
+    def test_optimize_life_expected_yield(self):
+        """Validate constrained SLSQP against an analytical optimum."""
+        sim = LIFESurveySimulation.__new__(LIFESurveySimulation)
+
+        mode = {
+            "timeMultiplier": 2.0,
+            "syst": {"ohTime": 0.125 * u.day},
+        }
+
+        sim.TargetList = SimpleNamespace(
+            nStars=3,
+            filter_mode=mode,
+        )
+
+        sim.Observatory = SimpleNamespace(
+            settlingTime=0.125 * u.day,
+        )
+
+        sim.OpticalSystem = SimpleNamespace(
+            intCutoff=10.0 * u.day,
+        )
+
+        initial = np.array([1.0, 1.0, 0.0]) * u.day
+
+        sim.initialize_life_bilp = Mock(
+            return_value=initial,
+        )
+
+        sim.Completeness = Mock()
+        sim.Completeness._continuous_completeness_config = None
+
+        weights = np.array([1.0, 2.0, 10.0])
+
+        def statistics(intTimes, TL, sInds, mode, *, continuous):
+            days = intTimes.to_value(u.day)
+            w = weights[sInds]
+
+            return {
+                "expected_detections": w * (1.0 - np.exp(-days)),
+                "d_expected_detections_dt": (w * np.exp(-days) / u.day),
+            }
+
+        sim.Completeness.get_ppop_detection_statistics.side_effect = statistics
+
+        allocation = sim.optimize_life_expected_yield(
+            6.5 * u.day,
+            mode,
+        )
+
+        expected = np.array(
+            [
+                (3.0 - np.log(2.0)) / 2.0,
+                (3.0 + np.log(2.0)) / 2.0,
+                0.0,
+            ]
+        )
+
+        np.testing.assert_allclose(
+            allocation.to_value(u.day),
+            expected,
+            atol=1e-5,
+            rtol=0,
+        )
+
+        charged_time = 2.0 * np.sum(allocation) + 2.0 * 0.25 * u.day
+
+        self.assertAlmostEqual(
+            charged_time.to_value(u.day),
+            6.5,
+        )
+
+        sim.Completeness.configure_continuous_completeness.assert_called_with()
+
+        # Reject improvements that exist only in the smooth surrogate.
+        def inconsistent_statistics(intTimes, TL, sInds, mode, *, continuous):
+            result = statistics(
+                intTimes,
+                TL,
+                sInds,
+                mode,
+                continuous=continuous,
+            )
+
+            if not continuous:
+                days = intTimes.to_value(u.day)
+
+                result["expected_detections"] = np.where(
+                    np.isclose(days, 1.0),
+                    1.0,
+                    0.0,
+                )
+
+            return result
+
+        sim.Completeness.get_ppop_detection_statistics.side_effect = (
+            inconsistent_statistics
+        )
+
+        allocation = sim.optimize_life_expected_yield(
+            6.5 * u.day,
+            mode,
+        )
+
+        np.testing.assert_array_equal(
+            allocation.to_value(u.day),
+            initial.to_value(u.day),
+        )
+
     def test_calc_targ_intTime_reference(self):
         """Reuse physical reference times with correct target indexing."""
         survey, mode = self._make_life_scheduler()

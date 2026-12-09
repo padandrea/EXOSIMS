@@ -4,6 +4,7 @@ import astropy.units as u
 import numpy as np
 from astropy.coordinates import BarycentricMeanEcliptic
 from ortools.linear_solver import pywraplp
+from scipy.optimize import minimize
 
 from EXOSIMS.Prototypes.SurveySimulation import SurveySimulation
 
@@ -788,6 +789,159 @@ class LIFESurveySimulation(SurveySimulation):
             raise ValueError("Invalid continuous LIFE objective or gradient.")
 
         return -float(np.sum(expected)), -derivative
+
+    def optimize_life_expected_yield(self, budget, mode, n_bins=400):
+        """Optimize LIFE integration times using BILP and SLSQP.
+
+        Args:
+            budget (astropy.units.Quantity):
+                Total available observing time, including overhead.
+            mode (dict):
+                LIFE reference detection observing mode.
+            n_bins (int):
+                Number of time intervals for continuous completeness.
+
+        Returns:
+            astropy.units.Quantity:
+                Optimized science integration times in days for all targets.
+
+        Notes:
+            Uses the BILP allocation as the initial SLSQP solution.
+            Observation overhead is reserved for the selected subset
+            throughout optimization.
+
+            The final allocation is evaluated using exact population
+            statistics. Retain the BILP allocation if SLSQP reduces
+            the exact expected detection count.
+
+            This is a static allocation with a fixed candidate subset.
+        """
+        initial = self.initialize_life_bilp(budget, mode)
+
+        sInds = np.flatnonzero(initial.to_value(u.day) > 0)
+
+        if sInds.size == 0:
+            return initial
+
+        TL = self.TargetList
+        OS = self.OpticalSystem
+        Obs = self.Observatory
+
+        total = float(budget.to_value(u.day))
+
+        overhead = float((Obs.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
+
+        multiplier = float(mode["timeMultiplier"])
+
+        science_budget = (total - sInds.size * overhead) / multiplier
+
+        upper = min(
+            science_budget,
+            float(OS.intCutoff.to_value(u.day)) / multiplier,
+        )
+
+        if upper <= 0:
+            raise RuntimeError("No science time remains after overhead.")
+
+        t0 = initial[sInds].to_value(u.day)
+
+        if np.sum(t0) > science_budget + 1e-10 or np.any(t0 > upper + 1e-10):
+            raise RuntimeError("Initial BILP allocation is infeasible.")
+
+        constraints = {
+            "type": "ineq",
+            "fun": lambda t: science_budget - np.sum(t),
+            "jac": lambda t: -np.ones_like(t),
+        }
+
+        bounds = [(0.0, upper)] * sInds.size
+
+        previous_config = getattr(
+            self.Completeness,
+            "_continuous_completeness_config",
+            None,
+        )
+
+        try:
+            self.Completeness.configure_continuous_completeness(
+                max_time=upper * u.day,
+                n_bins=n_bins,
+            )
+
+            result = minimize(
+                self.life_expected_yield_objective,
+                np.minimum(t0, upper),
+                args=(sInds, mode),
+                jac=True,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=constraints,
+                options={
+                    "maxiter": 200,
+                    "ftol": 1e-9,
+                },
+            )
+
+        finally:
+            if previous_config is None:
+                self.Completeness.configure_continuous_completeness()
+            else:
+                seconds, previous_bins = previous_config
+
+                self.Completeness.configure_continuous_completeness(
+                    max_time=seconds * u.s,
+                    n_bins=previous_bins,
+                )
+
+        if not result.success:
+            raise RuntimeError(f"LIFE SLSQP optimization failed: {result.message}")
+
+        optimized = np.asarray(result.x, dtype=float)
+
+        if (
+            optimized.shape != t0.shape
+            or np.any(~np.isfinite(optimized))
+            or np.any(optimized < -1e-10)
+            or np.any(optimized > upper + 1e-10)
+            or np.sum(optimized) > science_budget + 1e-10
+        ):
+            raise RuntimeError("LIFE SLSQP returned an infeasible allocation.")
+
+        optimized = np.clip(optimized, 0.0, upper)
+
+        # Repair small numerical violations of the time constraint.
+        used_time = np.sum(optimized)
+
+        if used_time > science_budget:
+            optimized *= science_budget / used_time
+
+        initial_statistics = self.Completeness.get_ppop_detection_statistics(
+            t0 * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
+
+        optimized_statistics = self.Completeness.get_ppop_detection_statistics(
+            optimized * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
+
+        initial_yield = np.sum(initial_statistics["expected_detections"])
+
+        optimized_yield = np.sum(optimized_statistics["expected_detections"])
+
+        if optimized_yield < initial_yield:
+            return initial
+
+        allocation = np.zeros(TL.nStars) * u.day
+        allocation[sInds] = optimized * u.day
+
+        return allocation
 
     def calc_targ_intTime(self, sInds, startTimes, mode):
         """Return physical reference integration times for LIFE targets.
