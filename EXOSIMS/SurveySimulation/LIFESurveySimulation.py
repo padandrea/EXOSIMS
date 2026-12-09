@@ -1137,7 +1137,10 @@ class LIFESurveySimulation(SurveySimulation):
     def configure_life_lookahead(self, depth=1, beam_width=8):
         """Configure chronological expected-yield scheduling.
 
-        Depth one implements Greedy. Larger depths use beam search.
+        Depth k counts the immediate observation and k-1 future observations.
+
+        Depth one uses immediate reward-rate ranking. Larger depths use
+        beam search. The simple Greedy reference is a separate policy.
 
         Candidate integration times are derived from the independent
         planning population. All targets may enter the schedule.
@@ -1149,8 +1152,8 @@ class LIFESurveySimulation(SurveySimulation):
             self._life_lookahead_config = None
             return
 
-        if depth not in (1, 3, 5):
-            raise ValueError("Lookahead depth must be 1, 3 or 5.")
+        if depth not in (1, 2, 3, 5):
+            raise ValueError("Lookahead depth must be 1, 2, 3 or 5.")
 
         if not isinstance(beam_width, int) or beam_width < 1:
             raise ValueError("beam_width must be a positive integer.")

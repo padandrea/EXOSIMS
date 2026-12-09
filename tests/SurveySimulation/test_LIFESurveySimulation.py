@@ -816,7 +816,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
             side_effect=lambda tl, sInd, mode: matrices[sInd]
         )
 
-        for depth, expected in ((1, 0), (3, 1), (5, 1)):
+        for depth, expected in ((1, 0), (2, 1), (3, 1), (5, 1)):
             with self.subTest(depth=depth):
                 survey.configure_life_lookahead(
                     depth=depth,
@@ -871,6 +871,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         configurations = (
             ("greedy", 1),
             ("lookahead", 1),
+            ("lookahead", 2),
             ("lookahead", 3),
             ("lookahead", 5),
             ("slsqp", 1),
