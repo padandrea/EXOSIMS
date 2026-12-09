@@ -711,15 +711,23 @@ class LIFESurveySimulation(SurveySimulation):
         beam_width=8,
         random_seed=42,
         n_bins=400,
+        objective="E",
     ):
         """Configure a chronological LIFE scheduling policy.
 
         Greedy and randomized scheduling share the Lookahead
-        exposure candidates. SLSQP and AYO construct static
-        allocations and use a common visibility-aware dispatch.
+        exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
+        construct static allocations and use a common
+        visibility-aware dispatch.
         """
         return scheduling.configure_life_chronological_policy(
-            self, policy=policy, depth=depth, beam_width=beam_width, random_seed=random_seed, n_bins=n_bins,
+            self,
+            policy=policy,
+            depth=depth,
+            beam_width=beam_width,
+            random_seed=random_seed,
+            n_bins=n_bins,
+            objective=objective,
         )
 
     def configure_life_lookahead(self, depth=1, beam_width=8):
@@ -857,6 +865,7 @@ class LIFESurveySimulation(SurveySimulation):
         )[:, ::-1]
 
         options = []
+        planning_matrices = []
 
         for sInd in range(TL.nStars):
             matrix = self.Completeness.get_ppop_detection_times(
@@ -867,6 +876,8 @@ class LIFESurveySimulation(SurveySimulation):
 
             if matrix.ndim != 2 or matrix.shape[0] == 0:
                 raise ValueError("Invalid planning detection-time matrix.")
+
+            planning_matrices.append(matrix)
 
             finite = matrix[np.isfinite(matrix) & (matrix > 0)]
 
@@ -900,6 +911,7 @@ class LIFESurveySimulation(SurveySimulation):
             "next_bad": next_bad,
             "end": mission_end,
             "options": options,
+            "planning_matrices": planning_matrices,
         }
 
     def _life_lookahead_actions(self, now, visited):

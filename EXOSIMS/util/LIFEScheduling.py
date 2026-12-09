@@ -846,15 +846,28 @@ def configure_life_chronological_policy(
     beam_width=8,
     random_seed=42,
     n_bins=400,
+    objective="E",
 ):
     """Configure a chronological LIFE scheduling policy.
 
     Greedy and randomized scheduling share the Lookahead
-    exposure candidates. SLSQP and AYO construct static
-    allocations and use a common visibility-aware dispatch.
+    exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
+    construct static allocations and use a common
+    visibility-aware dispatch.
     """
-    if policy not in ("greedy", "lookahead", "random", "slsqp", "ayo"):
+    if policy not in (
+        "greedy", "lookahead", "random",
+        "slsqp", "ayo", "lifesimft_greedy",
+    ):
         raise ValueError("Unknown LIFE scheduling policy.")
+
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
+    if objective == "P" and policy != "lifesimft_greedy":
+        raise NotImplementedError(
+            "P optimization is not yet implemented for this policy."
+        )
 
     if self.TimeKeeping.currentTimeNorm != 0 * u.day:
         raise ValueError("Configure the policy at mission start.")
@@ -869,6 +882,7 @@ def configure_life_chronological_policy(
 
     config = self._life_lookahead_config
     config["policy"] = policy
+    config["objective"] = objective
 
     TL = self.TargetList
     comp = self.Completeness
@@ -912,6 +926,27 @@ def configure_life_chronological_policy(
 
     if budget <= overhead:
         allocation = np.zeros(TL.nStars)
+
+    elif policy == "lifesimft_greedy":
+        # Use the same threshold margin as chronological Lookahead
+        # to avoid losing detections through unit-conversion roundoff.
+        matrices = [
+            matrix + 1e-10
+            for matrix in config["planning_matrices"]
+        ]
+
+        allocation = allocate_greedy(
+            matrices,
+            budget,
+            objective=objective,
+            overhead=overhead,
+            multiplier=multiplier,
+            cutoff=config["cutoff"],
+            star_ids=[
+                comp.PlanetPopulation.get_ppop_star_id(name)
+                for name in TL.Name
+            ],
+        )
 
     elif policy == "slsqp":
         allocation = self.optimize_life_expected_yield(

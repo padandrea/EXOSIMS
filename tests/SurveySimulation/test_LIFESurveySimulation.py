@@ -944,18 +944,22 @@ class TestLIFESurveySimulation(unittest.TestCase):
         )
 
         configurations = (
-            ("greedy", 1),
-            ("lookahead", 1),
-            ("lookahead", 2),
-            ("lookahead", 3),
-            ("lookahead", 5),
-            ("slsqp", 1),
-            ("ayo", 1),
-            ("random", 1),
+            ("greedy", 1, "E"),
+            ("lookahead", 1, "E"),
+            ("lookahead", 2, "E"),
+            ("lookahead", 3, "E"),
+            ("lookahead", 5, "E"),
+            ("slsqp", 1, "E"),
+            ("ayo", 1, "E"),
+            ("random", 1, "E"),
+            ("lifesimft_greedy", 1, "E"),
+            ("lifesimft_greedy", 1, "P"),
         )
 
-        for policy, depth in configurations:
-            with self.subTest(policy=policy, depth=depth):
+        for policy, depth, objective in configurations:
+            with self.subTest(
+                policy=policy, depth=depth, objective=objective
+            ):
                 survey = LIFESurveySimulation(**deepcopy(specs))
 
                 tl = survey.TargetList
@@ -979,6 +983,12 @@ class TestLIFESurveySimulation(unittest.TestCase):
                     beam_width=8,
                     random_seed=42,
                     n_bins=400,
+                    objective=objective,
+                )
+
+                self.assertEqual(
+                    survey._life_lookahead_config["objective"],
+                    objective,
                 )
 
                 self.assertEqual(
@@ -1064,6 +1074,78 @@ class TestLIFESurveySimulation(unittest.TestCase):
                     )
 
                     previous_end = end
+
+    def test_lifesimft_greedy_objective_dispatch(self):
+        """Verify distinct E/P allocations through the scheduler interface."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 2.1 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([2.1]) * u.day
+
+        grid = np.array([0.0, 1.0, 2.1])
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        survey.koMaps["nuller"] = np.ones(
+            (4, grid.size), dtype=bool
+        )
+
+        survey.TargetList.Name = np.array(["0", "1", "2", "3"])
+
+        survey.Completeness.PlanetPopulation = SimpleNamespace(
+            get_ppop_star_id=int
+        )
+
+        matrices = [
+            np.array([[1], [1], [np.inf], [np.inf]]) * u.day,
+            np.array([[1], [1], [np.inf], [np.inf]]) * u.day,
+            np.array([[np.inf], [np.inf], [1], [1]]) * u.day,
+            np.empty((4, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        for objective, expected in (
+            ("E", [0, 1]),
+            ("P", [0, 2]),
+        ):
+            with self.subTest(objective=objective):
+                survey.configure_life_chronological_policy(
+                    policy="lifesimft_greedy",
+                    objective=objective,
+                )
+
+                config = survey._life_lookahead_config
+
+                allocation = config["planned_allocation"]
+
+                np.testing.assert_array_equal(
+                    np.flatnonzero(allocation),
+                    expected,
+                )
+
+                self.assertLessEqual(
+                    allocation.sum(), 2.1
+                )
+
+                action = survey._life_lookahead_search(
+                    0.0,
+                    frozenset(),
+                )
+
+                self.assertIn(action[0], expected)
+
+                self.assertAlmostEqual(
+                    action[1], allocation[action[0]]
+                )
 
     def test_life_greedy_differs_from_lookahead_one(self):
         """Distinguish completeness and yield-efficiency policies."""
