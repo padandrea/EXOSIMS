@@ -1,0 +1,792 @@
+"""LIFE-specific scheduling and allocation algorithms."""
+
+import astropy.units as u
+import numpy as np
+from ortools.linear_solver import pywraplp
+from scipy.optimize import minimize
+
+
+# ============================================================
+# BILP - Initial allocation
+# ============================================================
+
+def initialize_life_bilp(self, budget, mode):
+    """Select a fixed-exposure LIFE target subset using BILP.
+
+    Args:
+        budget (astropy.units.Quantity):
+            Total available observing time, including overhead.
+        mode (dict):
+            LIFE reference detection observing mode.
+
+    Returns:
+        astropy.units.Quantity:
+            Initial science integration times in days, with zero
+            assigned to unselected targets.
+
+    Notes:
+        Adapted from the fixed-time BILP initialization in
+        EXOSIMS SLSQPScheduler. Uses exact expected planet
+        counts from the independent planning population.
+
+        This is a static allocation, not a chronological schedule.
+    """
+    TL = self.TargetList
+    OS = self.OpticalSystem
+    Obs = self.Observatory
+
+    if mode is not TL.filter_mode:
+        raise ValueError("BILP requires the LIFE reference observing mode.")
+
+    if not isinstance(budget, u.Quantity):
+        raise TypeError("budget must be a time Quantity.")
+
+    total = np.asarray(budget.to_value(u.day), dtype=float)
+
+    if total.ndim != 0 or not np.isfinite(total) or total < 0:
+        raise ValueError("budget must be finite, nonnegative and scalar.")
+
+    overhead = (Obs.settlingTime + mode["syst"]["ohTime"]).to_value(u.day)
+
+    multiplier = float(mode["timeMultiplier"])
+
+    if not np.isfinite(overhead) or overhead < 0:
+        raise ValueError("Observation overhead must be finite and nonnegative.")
+
+    if not np.isfinite(multiplier) or multiplier < 1:
+        raise ValueError("timeMultiplier must be finite and at least one.")
+
+    times = np.asarray(TL.int_tmin.to_value(u.day), dtype=float)
+
+    if times.shape != (TL.nStars,):
+        raise ValueError("Reference integration times must match the target list.")
+
+    allocation = np.zeros(TL.nStars)
+    costs = times * multiplier + overhead
+    cutoff = OS.intCutoff.to_value(u.day)
+
+    valid = (
+        np.isfinite(times)
+        & (times > 0)
+        & (times * multiplier <= cutoff)
+        & (costs <= total)
+    )
+
+    sInds = np.flatnonzero(valid)
+
+    if sInds.size == 0:
+        return allocation * u.day
+
+    statistics = self.Completeness.get_ppop_detection_statistics(
+        times[sInds] * u.day,
+        TL,
+        sInds,
+        mode,
+        continuous=False,
+    )
+
+    rewards = np.asarray(
+        statistics["expected_detections"],
+        dtype=float,
+    )
+
+    if (
+        rewards.shape != sInds.shape
+        or np.any(~np.isfinite(rewards))
+        or np.any(rewards < 0)
+    ):
+        raise ValueError("Invalid LIFE expected detection counts.")
+
+    productive = rewards > 0
+    sInds = sInds[productive]
+    rewards = rewards[productive]
+
+    if sInds.size == 0:
+        return allocation * u.day
+
+    solver = pywraplp.Solver(
+        "LIFEBILP",
+        pywraplp.Solver.CBC_MIXED_INTEGER_PROGRAMMING,
+    )
+
+    variables = [solver.IntVar(0, 1, f"x{index}") for index in sInds]
+
+    constraint = solver.Constraint(
+        0.0,
+        float(total),
+    )
+
+    objective = solver.Objective()
+
+    for variable, index, reward in zip(variables, sInds, rewards):
+        constraint.SetCoefficient(variable, float(costs[index]))
+        objective.SetCoefficient(variable, float(reward))
+
+    objective.SetMaximization()
+    solver.SetTimeLimit(5 * 60 * 1000)
+
+    status = solver.Solve()
+
+    if status != pywraplp.Solver.OPTIMAL:
+        raise RuntimeError("LIFE BILP did not establish an optimal solution.")
+
+    selected = np.array([variable.solution_value() > 0.5 for variable in variables])
+
+    selected_indices = sInds[selected]
+
+    if np.sum(costs[selected_indices]) > total + 1e-10:
+        raise RuntimeError("LIFE BILP exceeded the observing budget.")
+
+    allocation[selected_indices] = times[selected_indices]
+
+    return allocation * u.day
+
+
+# ============================================================
+# SLSQP - Continuous optimization
+# ============================================================
+
+def life_expected_yield_objective(self, t, sInds, mode):
+    """Return the LIFE SLSQP objective and analytical Jacobian.
+
+    Args:
+        t (numpy.ndarray):
+            Science integration times in days, without units.
+        sInds (numpy.ndarray):
+            Target-star indices aligned with the integration times.
+        mode (dict):
+            LIFE reference detection observing mode.
+
+    Returns:
+        tuple:
+            Negative expected detection count and its gradient
+            with respect to integration times in days.
+
+    Notes:
+        Adapted from the EXOSIMS SLSQPScheduler
+        objective and Jacobian. Both are evaluated together to
+        avoid redundant completeness calculations.
+
+        Continuous completeness must be configured before use.
+        Zero-time targets are retained in the gradient.
+    """
+    TL = self.TargetList
+
+    if mode is not TL.filter_mode:
+        raise ValueError("SLSQP requires the LIFE reference observing mode.")
+
+    t = np.asarray(t, dtype=float)
+    sInds = np.asarray(sInds)
+
+    if t.ndim != 1 or t.shape != sInds.shape:
+        raise ValueError("Integration times must match the target indices.")
+
+    statistics = self.Completeness.get_ppop_detection_statistics(
+        t * u.day,
+        TL,
+        sInds,
+        mode,
+        continuous=True,
+    )
+
+    expected = np.asarray(
+        statistics["expected_detections"],
+        dtype=float,
+    )
+
+    derivative = np.asarray(
+        statistics["d_expected_detections_dt"].to_value(1 / u.day),
+        dtype=float,
+    )
+
+    if (
+        expected.shape != t.shape
+        or derivative.shape != t.shape
+        or np.any(~np.isfinite(expected))
+        or np.any(~np.isfinite(derivative))
+    ):
+        raise ValueError("Invalid continuous LIFE objective or gradient.")
+
+    return -float(np.sum(expected)), -derivative
+
+
+def optimize_life_expected_yield(self, budget, mode, n_bins=400):
+    """Optimize LIFE integration times using BILP and SLSQP.
+
+    Args:
+        budget (astropy.units.Quantity):
+            Total available observing time, including overhead.
+        mode (dict):
+            LIFE reference detection observing mode.
+        n_bins (int):
+            Number of time intervals for continuous completeness.
+
+    Returns:
+        astropy.units.Quantity:
+            Optimized science integration times in days for all targets.
+
+    Notes:
+        Uses the BILP allocation as the initial SLSQP solution.
+        Observation overhead is reserved for the selected subset
+        throughout optimization.
+
+        The final allocation is evaluated using exact population
+        statistics. Retain the BILP allocation if SLSQP reduces
+        the exact expected detection count.
+
+        This is a static allocation with a fixed candidate subset.
+    """
+    initial = self.initialize_life_bilp(budget, mode)
+
+    sInds = np.flatnonzero(initial.to_value(u.day) > 0)
+
+    if sInds.size == 0:
+        return initial
+
+    TL = self.TargetList
+    OS = self.OpticalSystem
+    Obs = self.Observatory
+
+    total = float(budget.to_value(u.day))
+
+    overhead = float((Obs.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
+
+    multiplier = float(mode["timeMultiplier"])
+
+    science_budget = (total - sInds.size * overhead) / multiplier
+
+    upper = min(
+        science_budget,
+        float(OS.intCutoff.to_value(u.day)) / multiplier,
+    )
+
+    if upper <= 0:
+        raise RuntimeError("No science time remains after overhead.")
+
+    t0 = initial[sInds].to_value(u.day)
+
+    if np.sum(t0) > science_budget + 1e-10 or np.any(t0 > upper + 1e-10):
+        raise RuntimeError("Initial BILP allocation is infeasible.")
+
+    constraints = {
+        "type": "ineq",
+        "fun": lambda t: science_budget - np.sum(t),
+        "jac": lambda t: -np.ones_like(t),
+    }
+
+    bounds = [(0.0, upper)] * sInds.size
+
+    previous_config = getattr(
+        self.Completeness,
+        "_continuous_completeness_config",
+        None,
+    )
+
+    try:
+        self.Completeness.configure_continuous_completeness(
+            max_time=upper * u.day,
+            n_bins=n_bins,
+        )
+
+        result = minimize(
+            self.life_expected_yield_objective,
+            np.minimum(t0, upper),
+            args=(sInds, mode),
+            jac=True,
+            method="SLSQP",
+            bounds=bounds,
+            constraints=constraints,
+            options={
+                "maxiter": 200,
+                "ftol": 1e-9,
+            },
+        )
+
+    finally:
+        if previous_config is None:
+            self.Completeness.configure_continuous_completeness()
+        else:
+            seconds, previous_bins = previous_config
+
+            self.Completeness.configure_continuous_completeness(
+                max_time=seconds * u.s,
+                n_bins=previous_bins,
+            )
+
+    if not result.success:
+        raise RuntimeError(f"LIFE SLSQP optimization failed: {result.message}")
+
+    optimized = np.asarray(result.x, dtype=float)
+
+    if (
+        optimized.shape != t0.shape
+        or np.any(~np.isfinite(optimized))
+        or np.any(optimized < -1e-10)
+        or np.any(optimized > upper + 1e-10)
+        or np.sum(optimized) > science_budget + 1e-10
+    ):
+        raise RuntimeError("LIFE SLSQP returned an infeasible allocation.")
+
+    optimized = np.clip(optimized, 0.0, upper)
+
+    # Repair small numerical violations of the time constraint.
+    used_time = np.sum(optimized)
+
+    if used_time > science_budget:
+        optimized *= science_budget / used_time
+
+    initial_statistics = self.Completeness.get_ppop_detection_statistics(
+        t0 * u.day,
+        TL,
+        sInds,
+        mode,
+        continuous=False,
+    )
+
+    optimized_statistics = self.Completeness.get_ppop_detection_statistics(
+        optimized * u.day,
+        TL,
+        sInds,
+        mode,
+        continuous=False,
+    )
+
+    initial_yield = np.sum(initial_statistics["expected_detections"])
+
+    optimized_yield = np.sum(optimized_statistics["expected_detections"])
+
+    if optimized_yield < initial_yield:
+        return initial
+
+    allocation = np.zeros(TL.nStars) * u.day
+    allocation[sInds] = optimized * u.day
+
+    return allocation
+
+
+# ============================================================
+# AYO - Sacrifice and redistribution
+# ============================================================
+
+def allocate_ayo(curves, options, budget, overhead, multiplier):
+    """Sacrifice inefficient targets and redistribute time by marginal yield.
+
+    ``curves`` are native expected-count PCHIP interpolants, with time in
+    seconds. ``options`` are exact threshold times (days), cumulative counts
+    per universe, and efficiencies from the same planning population.
+    All resource arguments are in days except the dimensionless multiplier.
+    The result is science integration time in days for every target.
+
+    This is a LIFE adaptation of AYO, not an exact reproduction of a published
+    implementation. It uses one interpolation-bin-sized redistribution step,
+    charges overhead for active targets, and retains the best exact allocation
+    visited. No keepout or chronological decisions are made here.
+    """
+    n = len(curves)
+    if n != len(options) or not np.isfinite(budget) or budget < 0:
+        raise ValueError("Invalid AYO inputs.")
+    if not np.isfinite(overhead) or overhead < 0:
+        raise ValueError("Invalid AYO overhead.")
+    if not np.isfinite(multiplier) or multiplier < 1:
+        raise ValueError("Invalid AYO multiplier.")
+    if not n or budget <= overhead:
+        return np.zeros(n)
+
+    edges = np.asarray(curves[0].x, dtype=float)
+    if edges.size < 2 or edges[0] != 0 or not np.all(np.diff(edges) > 0):
+        raise ValueError("Invalid AYO interpolation grid.")
+    if not all(np.array_equal(c.x, edges) for c in curves):
+        raise ValueError("AYO curves must use the same interpolation grid.")
+    upper = edges[-1] / 86400.0
+    step = (edges[1] - edges[0]) / 86400.0
+    if upper <= 0 or not np.isclose(np.diff(edges), edges[1] - edges[0]).all():
+        raise ValueError("AYO requires a uniform interpolation grid.")
+    coefficients = np.stack([c.c for c in curves], axis=-1)
+    ids = np.arange(n)
+
+    def smooth(t, derivative=False):
+        seconds = np.clip(t * 86400.0, edges[0], edges[-1])
+        j = np.clip(
+            np.searchsorted(edges, seconds, side="right") - 1, 0, edges.size - 2
+        )
+        dx = seconds - edges[j]
+        a, b, c, d = coefficients[:, j, ids]
+        if derivative:
+            return ((3 * a * dx + 2 * b) * dx + c) * 86400.0
+        return ((a * dx + b) * dx + c) * dx + d
+
+    def exact(t):
+        total = 0.0
+        for exposure, (times, rewards, _) in zip(t, options):
+            j = np.searchsorted(times, exposure, side="right")
+            if j:
+                total += rewards[j - 1]
+        return float(total)
+
+    def cost(t):
+        return float(multiplier * np.sum(t) + overhead * np.count_nonzero(t))
+
+    def sacrifice(t):
+        active = np.flatnonzero(t > 0)
+        efficiency = smooth(t)[active] / (overhead + multiplier * t[active])
+        victim = active[np.argmin(efficiency)]
+        t[victim] = 0.0
+
+    def redistribute(t):
+        # Once sacrificed, a target cannot re-enter this AYO allocation.
+        active = t > 0
+        for _ in range(int(np.ceil(budget / (multiplier * step))) + n + 2):
+            remaining = (budget - cost(t)) / multiplier
+            if remaining <= 1e-10:
+                break
+            increments = np.minimum(
+                np.minimum(step, remaining), np.maximum(upper - t, 0)
+            )
+            feasible = active & (increments > 1e-10)
+            if not np.any(feasible):
+                break
+            gradient = np.maximum(smooth(t, derivative=True), 0)
+            gradient[~feasible] = -np.inf
+            i = int(np.argmax(gradient))
+            if gradient[i] <= 0:
+                break
+            t[i] += increments[i]
+        return t
+
+    # Seed at peak expected yield per charged time on the common grid.
+    positive = edges[1:] / 86400.0
+    grid_yield = np.stack([c(edges[1:]) for c in curves])
+    grid_rates = grid_yield / (overhead + multiplier * positive)
+    j = np.argmax(grid_rates, axis=1)
+    t = positive[j].copy()
+    t[grid_rates[ids, j] <= 0] = 0.0
+
+    while cost(t) > budget:
+        sacrifice(t)
+    best = t.copy()
+    best_yield = exact(best)
+    t = redistribute(t)
+    score = exact(t)
+    if score > best_yield:
+        best, best_yield = t.copy(), score
+    smooth_yield = float(smooth(t).sum())
+
+    while np.count_nonzero(t) > 1:
+        candidate = t.copy()
+        sacrifice(candidate)
+        candidate = redistribute(candidate)
+        score = exact(candidate)
+        if score > best_yield:
+            best, best_yield = candidate.copy(), score
+        new_smooth = float(smooth(candidate).sum())
+        if new_smooth <= smooth_yield + 1e-10:
+            break
+        t, smooth_yield = candidate, new_smooth
+
+    if cost(best) > budget + 1e-9 or np.any(best > upper + 1e-9):
+        raise RuntimeError("AYO returned an infeasible allocation.")
+    return best
+
+
+# ============================================================
+# Greedy - Reference policy
+# ============================================================
+
+def select_greedy_reference(actions, config):
+    """Select a target by the existing Greedy reference policy."""
+    def greedy_rank(action):
+        sInd, exposure, cost, reward = action
+
+        first = config["first_detection_times"][sInd]
+
+        probability = (
+            np.searchsorted(
+                first,
+                exposure,
+                side="right",
+            )
+            / first.size
+        )
+
+        return (
+            -probability,
+            cost,
+            sInd,
+            exposure,
+        )
+
+    return min(actions, key=greedy_rank)
+
+
+# ============================================================
+# Random - Reference policy
+# ============================================================
+
+def select_random_reference(actions, config):
+    """Select a target using the existing randomized priority."""
+    priority = config["random_priority"]
+
+    return min(
+        actions,
+        key=lambda action: (
+            priority[action[0]],
+            -action[3] / action[2],
+            action[1],
+        ),
+    )
+
+
+# ============================================================
+# Lookahead - Bounded beam search
+# ============================================================
+
+def select_lookahead(self, now, visited, config):
+    """Run the existing bounded beam search."""
+    # State: end time, visited targets, total reward, first action.
+    beam = [(now, frozenset(visited), 0.0, None)]
+
+    terminal = []
+
+    def rank(state):
+        end, _, reward, first = state
+
+        return (
+            -reward / (end - now),
+            -reward,
+            first[0],
+            first[1],
+        )
+
+    for _ in range(config["depth"]):
+        expanded = []
+
+        for current, used, reward, first in beam:
+            epoch, actions = self._life_future_actions(
+                current,
+                used,
+            )
+
+            if not actions:
+                if first is not None:
+                    terminal.append((current, used, reward, first))
+
+                continue
+
+            for action in actions[: config["beam_width"]]:
+                sInd, _, cost, gain = action
+
+                expanded.append(
+                    (
+                        epoch + cost,
+                        used | {sInd},
+                        reward + gain,
+                        action if first is None else first,
+                    )
+                )
+
+        if not expanded:
+            beam = []
+            break
+
+        expanded.sort(key=rank)
+
+        beam = expanded[: config["beam_width"]]
+
+    candidates = beam + terminal
+
+    if not candidates:
+        return None
+
+    return min(candidates, key=rank)[3]
+
+
+# ============================================================
+# Shared chronological policy configuration
+# ============================================================
+
+def configure_life_chronological_policy(
+    self,
+    policy="lookahead",
+    depth=1,
+    beam_width=8,
+    random_seed=42,
+    n_bins=400,
+):
+    """Configure a chronological LIFE scheduling policy.
+
+    Greedy and randomized scheduling share the Lookahead
+    exposure candidates. SLSQP and AYO construct static
+    allocations and use a common visibility-aware dispatch.
+    """
+    if policy not in ("greedy", "lookahead", "random", "slsqp", "ayo"):
+        raise ValueError("Unknown LIFE scheduling policy.")
+
+    if self.TimeKeeping.currentTimeNorm != 0 * u.day:
+        raise ValueError("Configure the policy at mission start.")
+
+    if np.any(self.starVisits):
+        raise ValueError("Configure the policy before observations.")
+
+    self.configure_life_lookahead(
+        depth=depth if policy == "lookahead" else 1,
+        beam_width=beam_width,
+    )
+
+    config = self._life_lookahead_config
+    config["policy"] = policy
+
+    TL = self.TargetList
+    comp = self.Completeness
+    mode = config["mode"]
+
+    if policy == "lookahead":
+        return
+
+    if policy == "random":
+        rng = np.random.default_rng(random_seed)
+
+        config["random_priority"] = rng.permutation(TL.nStars)
+
+        return
+
+    if policy == "greedy":
+        first_detection_times = []
+
+        for sInd in range(TL.nStars):
+            matrix = comp.get_ppop_detection_times(
+                TL,
+                sInd,
+                mode,
+            ).to_value(u.day)
+
+            first = np.min(
+                matrix,
+                axis=1,
+                initial=np.inf,
+            )
+
+            first_detection_times.append(np.sort(first))
+
+        config["first_detection_times"] = first_detection_times
+
+        return
+
+    budget = config["end"]
+    overhead = config["overhead"]
+    multiplier = config["multiplier"]
+
+    if budget <= overhead:
+        allocation = np.zeros(TL.nStars)
+
+    elif policy == "slsqp":
+        allocation = self.optimize_life_expected_yield(
+            budget * u.day,
+            mode,
+            n_bins=n_bins,
+        ).to_value(u.day)
+
+    else:
+        upper = min(
+            config["cutoff"],
+            (budget - overhead) / multiplier,
+        )
+
+        curves = []
+
+        for sInd in range(TL.nStars):
+            matrix = comp.get_ppop_detection_times(
+                TL,
+                sInd,
+                mode,
+            )
+
+            fitted = comp._fit_detection_curves(
+                matrix,
+                upper * 86400.0,
+                n_bins,
+            )
+
+            curves.append(fitted["expected_detections"][0])
+
+        allocation = allocate_ayo(
+            curves,
+            config["options"],
+            budget,
+            overhead,
+            multiplier,
+        )
+
+    if (
+        allocation.shape != (TL.nStars,)
+        or np.any(~np.isfinite(allocation))
+        or np.any(allocation < 0)
+        or np.any(allocation > config["cutoff"] + 1e-9)
+    ):
+        raise RuntimeError("Invalid LIFE allocation.")
+
+    charged = multiplier * np.sum(allocation) + overhead * np.count_nonzero(
+        allocation
+    )
+
+    if charged > budget + 1e-9:
+        raise RuntimeError("LIFE allocation exceeded the budget.")
+
+    config["planned_allocation"] = allocation.copy()
+
+    statistics = comp.get_ppop_detection_statistics(
+        allocation * u.day,
+        TL,
+        np.arange(TL.nStars),
+        mode,
+    )
+
+    options = []
+
+    for exposure, reward in zip(
+        allocation,
+        statistics["expected_detections"],
+    ):
+        if exposure > 0 and reward > 0:
+            rate = reward / (overhead + multiplier * exposure)
+
+            options.append(
+                (
+                    np.array([exposure]),
+                    np.array([reward]),
+                    np.array([rate]),
+                )
+            )
+
+        else:
+            options.append(
+                (
+                    np.empty(0),
+                    np.empty(0),
+                    np.empty(0),
+                )
+            )
+
+    config["options"] = options
+
+
+def _life_lookahead_search(self, now, visited):
+    """Return the first action of a bounded lookahead search."""
+    config = self._life_lookahead_config
+
+    actions = self._life_lookahead_actions(
+        now,
+        visited,
+    )
+
+    if not actions:
+        return None
+
+    policy = config.get("policy", "lookahead")
+
+    if policy == "greedy":
+        return select_greedy_reference(actions, config)
+
+    if policy == "random":
+        return select_random_reference(actions, config)
+
+    return select_lookahead(self, now, visited, config)
