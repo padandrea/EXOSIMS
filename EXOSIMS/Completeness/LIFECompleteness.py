@@ -262,8 +262,8 @@ class LIFECompleteness(Completeness):
         return result * u.s
 
     @staticmethod
-    def detection_statistics(detection_times, observation_time):
-        """Estimate LIFE detection statistics across simulated universes.
+    def detection_counts(detection_times, observation_time):
+        """Return the number of detectable planets in each universe.
 
         Args:
             detection_times (astropy.units.Quantity):
@@ -273,9 +273,8 @@ class LIFECompleteness(Completeness):
                 Finite nonnegative scalar observation budget.
 
         Returns:
-            dict:
-                Expected detections and probability of at least one detection; equal
-                weights for universes.
+            numpy.ndarray:
+                Detection counts ordered by universe identifier.
         """
         if not isinstance(detection_times, u.Quantity):
             raise TypeError("detection_times must be an Astropy Quantity.")
@@ -299,7 +298,16 @@ class LIFECompleteness(Completeness):
             raise ValueError("observation_time must be a finite nonnegative scalar.")
 
         detected = times <= float(budget)
-        counts = np.count_nonzero(detected, axis=1)
+
+        return np.count_nonzero(detected, axis=1)
+
+    @staticmethod
+    def detection_statistics(detection_times, observation_time):
+        """Estimate expected detections and at-least-one probability."""
+        counts = LIFECompleteness.detection_counts(
+            detection_times,
+            observation_time,
+        )
 
         return {
             "expected_detections": float(np.mean(counts)),

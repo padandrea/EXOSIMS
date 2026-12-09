@@ -163,6 +163,37 @@ class TestLIFECompleteness(unittest.TestCase):
         self.assertAlmostEqual(result["expected_detections"], 0.75)
         self.assertAlmostEqual(result["probability_at_least_one"], 0.5)
 
+    def test_detection_counts(self):
+        """Preserve the individual planning universe detection counts."""
+        counts = LIFECompleteness.detection_counts(
+            self.times,
+            2 * u.h,
+        )
+
+        np.testing.assert_array_equal(
+            counts,
+            [2, 0, 1, 0],
+        )
+
+    def test_joint_mission_detection_statistics(self):
+        """Distinguish overlapping and complementary detections."""
+        matrices = [
+            np.array([[1], [1], [np.inf], [np.inf], [np.inf]]) * u.h,
+            np.array([[1], [1], [np.inf], [np.inf], [np.inf]]) * u.h,
+            np.array([[np.inf], [np.inf], [1], [1], [np.inf]]) * u.h,
+        ]
+
+        a, b, c = [
+            LIFECompleteness.detection_counts(matrix, 1 * u.h)
+            for matrix in matrices
+        ]
+
+        self.assertAlmostEqual(np.mean(a + b), 0.8)
+        self.assertAlmostEqual(np.mean(a + c), 0.8)
+
+        self.assertAlmostEqual(np.mean((a + b) > 0), 0.4)
+        self.assertAlmostEqual(np.mean((a + c) > 0), 0.8)
+
     def test_inclusive_threshold(self):
         """Count planets detectable exactly at the time budget."""
         result = LIFECompleteness.detection_statistics(self.times, 4 * u.h)
