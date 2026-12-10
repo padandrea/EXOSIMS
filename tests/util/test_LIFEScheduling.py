@@ -418,6 +418,58 @@ class TestLIFEAYO(unittest.TestCase):
                 charged, 2.7 + 1e-9
             )
 
+    def test_ayo_expected_yield_fallback(self):
+        """Extend exposures without reducing joint probability."""
+        for thresholds, expected_probability in (
+            (np.array([[1.1, 1.1]]), 1.0),
+            (np.array([[1.1, np.inf]]), 0.5),
+        ):
+            with self.subTest(
+                probability=expected_probability
+            ):
+                curves, options = self.make_inputs(thresholds)
+
+                times = np.array([1.1, 2.0])
+
+                rewards = np.array([
+                    expected_probability,
+                    2.0 * expected_probability,
+                ])
+
+                options[0] = (
+                    times,
+                    rewards,
+                    rewards / times,
+                )
+
+                allocation = allocate_ayo(
+                    curves,
+                    options,
+                    budget=2.4,
+                    overhead=0.1,
+                    multiplier=1.0,
+                    objective="P",
+                    thresholds=thresholds,
+                )
+
+                self.assertAlmostEqual(
+                    allocation[0], 2.0
+                )
+
+                self.assertAlmostEqual(
+                    exact_joint_probability(
+                        allocation, thresholds
+                    ),
+                    expected_probability,
+                )
+
+                charged = (
+                    np.sum(allocation)
+                    + 0.1 * np.count_nonzero(allocation)
+                )
+
+                self.assertLessEqual(charged, 2.4)
+
     def test_ayo_probability_empty_population(self):
         thresholds = np.full((3, 4), np.inf)
 

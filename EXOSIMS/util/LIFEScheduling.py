@@ -1088,10 +1088,12 @@ def allocate_ayo(
     All resource arguments are in days except the dimensionless multiplier.
     The result is science integration time in days for every target.
 
-    This is a LIFE adaptation of AYO, not an exact reproduction of a published
-    implementation. It uses one interpolation-bin-sized redistribution step,
-    charges overhead for active targets, and retains the best exact allocation
-    visited. No keepout or chronological decisions are made here.
+    Redistribution uses interpolation-bin-sized steps and charges
+    overhead for active targets. Probability optimization uses
+    expected yield as a secondary objective and extends active
+    exposures when no further probability gain is feasible.
+    The best exact allocation is retained. Keepout and chronological
+    scheduling are handled separately.
     """
     n = len(curves)
 
@@ -1143,16 +1145,27 @@ def allocate_ayo(
 
         return float(smooth(t).sum())
 
-    def exact(t):
-        if objective == "P":
-            return exact_joint_probability(t, thresholds)
-
+    def exact_expected_yield(t):
         total = 0.0
+
         for exposure, (times, rewards, _) in zip(t, options):
             j = np.searchsorted(times, exposure, side="right")
+
             if j:
                 total += rewards[j - 1]
+
         return float(total)
+
+    def exact(t):
+        expected = exact_expected_yield(t)
+
+        if objective == "P":
+            return (
+                exact_joint_probability(t, thresholds),
+                expected,
+            )
+
+        return expected
 
     def cost(t):
         return float(multiplier * np.sum(t) + overhead * np.count_nonzero(t))
@@ -1174,6 +1187,58 @@ def allocate_ayo(
         victim = active[np.argmin(efficiency)]
         t[victim] = 0.0
 
+    def extend_expected_yield(t, active, remaining):
+        """Extend an active exposure using exact marginal yield."""
+        best_key = None
+        best_target = None
+        best_time = None
+
+        for i in np.flatnonzero(active):
+            times, rewards, _ = options[i]
+
+            current = np.searchsorted(
+                times, t[i], side="right"
+            )
+
+            reachable = min(upper, t[i] + remaining)
+
+            stop = np.searchsorted(
+                times, reachable, side="right"
+            )
+
+            if stop <= current:
+                continue
+
+            current_reward = (
+                rewards[current - 1] if current else 0.0
+            )
+
+            for j in range(current, stop):
+                delta_time = times[j] - t[i]
+                delta_reward = rewards[j] - current_reward
+
+                if delta_time <= 0 or delta_reward <= 0:
+                    continue
+
+                key = (
+                    delta_reward / (multiplier * delta_time),
+                    delta_reward,
+                    -delta_time,
+                    -i,
+                )
+
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_target = i
+                    best_time = times[j]
+
+        if best_target is None:
+            return False
+
+        t[best_target] = best_time
+
+        return True
+
     def redistribute(t):
         # Once sacrificed, a target cannot re-enter this AYO allocation.
         active = t > 0
@@ -1188,6 +1253,29 @@ def allocate_ayo(
             if not np.any(feasible):
                 break
             if objective == "P":
+                covered = np.any(
+                    thresholds <= t[:, None],
+                    axis=0,
+                )
+
+                reachable = np.minimum(
+                    upper, t + remaining
+                )
+
+                probability_gain_possible = np.any(
+                    active[:, None]
+                    & (~covered)[None, :]
+                    & (thresholds <= reachable[:, None])
+                )
+
+                if not probability_gain_possible:
+                    if extend_expected_yield(
+                        t, active, remaining
+                    ):
+                        continue
+
+                    break
+
                 _, gradient, _ = smooth_joint_probability(
                     t, thresholds, step
                 )
