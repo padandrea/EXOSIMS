@@ -790,6 +790,46 @@ def optimize_life_expected_yield(
     else:
         initial = self.initialize_life_slsqp(budget, mode, n_bins=n_bins)
 
+    return refine_life_slsqp(
+        self, budget, mode, initial, n_bins=n_bins,
+        objective=objective, thresholds=thresholds,
+    )
+
+
+def refine_life_slsqp(self, budget, mode, initial, n_bins=400,
+                      objective="E", thresholds=None, candidate_indices=None,
+                      covered=None):
+    """Run the upstream-style continuous solve with a supplied warm start.
+
+    Initial optimization includes every target. Dynamic optimization includes
+    only the unvisited initially eligible targets visible at the exposure start.
+    No BILP is rerun here. Planning curves retain fixed reference backgrounds.
+    LIFE charges remaining mission time, including its integration multiplier;
+    unlike upstream's dynamic full-mission constraint, this prevents overruns.
+    A dynamic warm start may be infeasible after waiting; pass it (clipped to
+    bounds) to SLSQP as upstream does. Never return an infeasible fallback.
+    Covered planning universes contribute zero marginal P, with the original
+    universe denominator retained. This is a P-specific extension.
+    """
+    TL = self.TargetList
+    comp = self.Completeness
+    dynamic = candidate_indices is not None
+    sInds = (np.arange(TL.nStars) if not dynamic
+             else np.asarray(candidate_indices, dtype=int))
+    if (sInds.ndim != 1 or np.any(sInds < 0) or np.any(sInds >= TL.nStars)
+            or np.unique(sInds).size != sInds.size):
+        raise ValueError("Invalid LIFE SLSQP candidate indices.")
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+    if objective == "P":
+        _, thresholds = _joint_probability_inputs(np.zeros(TL.nStars), thresholds)
+        thresholds = thresholds[sInds].copy()
+        if covered is not None:
+            mask = np.asarray(covered, dtype=bool)
+            if mask.shape != (thresholds.shape[1],):
+                raise ValueError("Invalid covered planning universe mask.")
+            thresholds[:, mask] = np.inf
+    allocation = np.zeros(TL.nStars)
     total = float(budget.to_value(u.day))
     overhead = float((self.Observatory.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
     multiplier = float(mode["timeMultiplier"])
@@ -798,13 +838,19 @@ def optimize_life_expected_yield(
     # Upstream objective uses >=0.1 s; use the same boundary for charging
     # and final cleanup to avoid a zero-cost observation at exactly 0.1 s.
     active_min = (0.1 * u.s).to_value(u.day)
-    t0 = initial.to_value(u.day).copy()
-    if t0.shape != (TL.nStars,) or np.any(~np.isfinite(t0)) or np.any(t0 < 0):
+    full = initial.to_value(u.day).copy()
+    if full.shape != (TL.nStars,) or np.any(~np.isfinite(full)) or np.any(full < 0):
         raise RuntimeError("Invalid initial LIFE allocation.")
+    t0 = full[sInds].copy()
     if not np.any(t0 > 0):
-        return initial
-    if upper <= 0 or np.any(t0 > upper + 1e-10):
+        return allocation * u.day
+    if upper <= 0:
+        if dynamic:
+            return allocation * u.day
         raise RuntimeError("Initial LIFE allocation is infeasible.")
+    if not dynamic and np.any(t0 > upper + 1e-10):
+        raise RuntimeError("Initial LIFE allocation is infeasible.")
+    t0 = np.minimum(t0, upper)
 
     def cost(t):
         active = t >= active_min
@@ -812,7 +858,8 @@ def optimize_life_expected_yield(
 
     # Apply upstream minimum exposure before exact seed comparison.
     t0[t0 < active_min] = 0.0
-    if cost(t0) > total + 1e-10:
+    seed_feasible = cost(t0) <= total + 1e-10
+    if not dynamic and not seed_feasible:
         raise RuntimeError("Initial LIFE allocation exceeds budget.")
 
     def objective_function(t):
@@ -840,7 +887,7 @@ def optimize_life_expected_yield(
             comp.configure_continuous_completeness(max_time=upper * u.day, n_bins=n_bins)
         result = minimize(
             objective_function, np.minimum(t0, upper), jac=True, method="SLSQP",
-            bounds=[(0.0, upper)] * TL.nStars, constraints=constraints,
+            bounds=[(0.0, upper)] * sInds.size, constraints=constraints,
             options={"maxiter": 60, "ftol": 1e-3},
         )
     finally:
@@ -881,16 +928,16 @@ def optimize_life_expected_yield(
 
     initial_score = exact(t0)
     final_score = exact(optimized)
-    fallback = final_score < initial_score
+    fallback = seed_feasible and final_score < initial_score
     self._life_slsqp_optimization = {
         "solver_success": bool(result.success), "solver_iterations": int(result.nit),
         "solver_message": str(result.message), "initial_reward": initial_score,
         "optimized_reward": final_score, "returned_seed": bool(fallback),
-        "n_variables": int(TL.nStars), "budget_repair_days": max(0.0, excess),
+        "n_variables": int(sInds.size), "budget_repair_days": max(0.0, excess),
+        "warm_start_feasible": bool(seed_feasible), "dynamic": bool(dynamic),
     }
-    if fallback:
-        return t0 * u.day
-    return optimized * u.day
+    allocation[sInds] = t0 if fallback else optimized
+    return allocation * u.day
 
 
 # ============================================================
@@ -1214,14 +1261,17 @@ def configure_life_chronological_policy(
     random_seed=42,
     n_bins=400,
     objective="E",
+    slsqp_static_opt_times=False,
 ):
     """Configure a chronological LIFE scheduling policy.
 
     Greedy and randomized scheduling share the Lookahead
     exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
-    construct static allocations and use common visibility filtering.
-    SLSQP uses upstream maxC dispatch (joint marginal P for the extension),
-    with fixed integration times, equivalent in intent to staticOptTimes=True.
+    initialize allocations and use common visibility filtering.
+    SLSQP defaults to dynamic warm-start reoptimization, as upstream does.
+    Set slsqp_static_opt_times=True to retain fixed integration times.
+    Both modes use fixed-reference LIFE planning physics and maxC dispatch
+    (marginal joint P for the extension).
     """
     if policy not in (
         "greedy", "lookahead", "random",
@@ -1417,9 +1467,13 @@ def configure_life_chronological_policy(
     config["planned_allocation"] = allocation.copy()
 
     if policy == "slsqp":
-        # Upstream staticOptTimes=True: retain the initialized integration
-        # times. Dynamic reoptimization is not implemented by this path.
-        config["slsqp_static_opt_times"] = True
+        if not isinstance(slsqp_static_opt_times, (bool, np.bool_)):
+            raise ValueError("slsqp_static_opt_times must be boolean.")
+        config["slsqp_static_opt_times"] = bool(slsqp_static_opt_times)
+        config["slsqp_n_bins"] = n_bins
+        config["slsqp_warm_allocation"] = allocation.copy()
+        # Upstream intTimeFilterInds is fixed from the initial optimized t0.
+        config["slsqp_eligible"] = allocation > 0
         if not isinstance(random_seed, (int, np.integer)) or random_seed < 0:
             raise ValueError("SLSQP tie seed must be a nonnegative integer.")
         config["slsqp_random_seed"] = int(random_seed)
@@ -1495,9 +1549,98 @@ def select_slsqp_target(actions, config, visited):
     return ties[int(rng.integers(len(ties)))]
 
 
+def slsqp_dynamic_actions(self, now, visited, *, commit=False):
+    """Reoptimize eligible start-visible targets, then apply full keepout.
+
+    This mirrors upstream calc_targ_intTime's warm-start solve. Previewing a
+    future epoch never updates warm times, visited targets or coverage. The
+    reference population and all threshold matrices remain unchanged.
+    """
+    config = self._life_lookahead_config
+    grid = config["grid"]
+    overhead = config["overhead"]
+    multiplier = config["multiplier"]
+    start = now + overhead
+    remaining = config["end"] - now
+    if start < grid[0] or start >= config["end"] or remaining <= overhead:
+        return []
+    lo = max(np.searchsorted(grid, start - 1e-9) - 1, 0)
+    last_good = config["next_bad"][:, lo] - 1
+    covered = config.get("covered")
+    if covered is not None and np.all(covered):
+        return []
+    warm = config["slsqp_warm_allocation"]
+    eligible = config["slsqp_eligible"]
+    indices = np.array([i for i in np.flatnonzero(eligible)
+                        if i not in visited and last_good[i] >= lo], dtype=int)
+    if indices.size == 0 or not np.any(warm[indices] > 0):
+        return []
+    # Keep preview metadata private as well as warm-start state. A failed solve
+    # remains an explicit error, not a silent switch to a different scheduler.
+    sentinel = object()
+    previous = getattr(self, "_life_slsqp_optimization", sentinel)
+    try:
+        refined = refine_life_slsqp(
+            self, remaining * u.day, config["mode"], warm * u.day,
+            n_bins=config["slsqp_n_bins"], objective=config["objective"],
+            thresholds=config.get("coverage_thresholds"),
+            candidate_indices=indices, covered=covered,
+        ).to_value(u.day)
+    finally:
+        if not commit:
+            if previous is sentinel:
+                if hasattr(self, "_life_slsqp_optimization"):
+                    del self._life_slsqp_optimization
+            else:
+                self._life_slsqp_optimization = previous
+    if commit:
+        warm[indices] = refined[indices]
+    actions = []
+    minimum = (1.0 * u.s).to_value(u.day)
+    for i in indices:
+        exposure = float(refined[i])
+        end = min(config["end"], grid[last_good[i]])
+        capacity = min(config["cutoff"], (end - start - 1e-9) / multiplier)
+        if exposure < minimum or exposure > capacity:
+            continue
+        if covered is None:
+            matrix = config["planning_matrices"][i]
+            reward = float(np.count_nonzero(matrix <= exposure) / matrix.shape[0])
+        else:
+            reward = mission_reward(config["coverage_thresholds"][i] <= exposure,
+                                    "P", covered)
+        if reward > 0:
+            actions.append((int(i), exposure, overhead + multiplier * exposure, reward))
+    return actions
+
+
+def slsqp_future_actions(self, now, visited):
+    """Preview only strictly future epochs after the actual failed decision."""
+    config = self._life_lookahead_config
+    remaining = config["slsqp_eligible"] & (config["slsqp_warm_allocation"] > 0)
+    if not any(i not in visited for i in np.flatnonzero(remaining)):
+        return None, []
+    if "covered" in config and np.all(config["covered"]):
+        return None, []
+    for epoch in config["grid"]:
+        if epoch <= now + 1e-9:
+            continue
+        if epoch >= config["end"]:
+            break
+        actions = slsqp_dynamic_actions(self, float(epoch), visited, commit=False)
+        if actions:
+            return float(epoch), actions
+    return None, []
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
+
+    if (config.get("policy") == "slsqp"
+            and not config.get("slsqp_static_opt_times", True)):
+        actions = slsqp_dynamic_actions(self, now, visited, commit=True)
+        return select_slsqp_target(actions, config, visited)
 
     actions = self._life_lookahead_actions(
         now,

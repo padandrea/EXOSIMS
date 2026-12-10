@@ -61,7 +61,8 @@ def test_slsqp_configuration_preserves_aligned_p_thresholds():
         configure_life_lookahead=lambda **kwargs: None,
         optimize_life_expected_yield=lambda *args, **kwargs: np.array([.1, .2])*u.day,
     )
-    scheduling.configure_life_chronological_policy(sim, policy="slsqp", objective="P", random_seed=7)
+    scheduling.configure_life_chronological_policy(sim, policy="slsqp", objective="P", random_seed=7,
+                                                    slsqp_static_opt_times=True)
     np.testing.assert_array_equal(cfg["coverage_thresholds"], [[.1, np.inf], [np.inf, .2]])
     np.testing.assert_array_equal(cfg["covered"], [False, False])
     assert cfg["slsqp_random_seed"] == 7

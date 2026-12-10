@@ -738,13 +738,15 @@ class LIFESurveySimulation(SurveySimulation):
         random_seed=42,
         n_bins=400,
         objective="E",
+        slsqp_static_opt_times=False,
     ):
         """Configure a chronological LIFE scheduling policy.
 
         Greedy and randomized scheduling share the Lookahead
         exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
-        construct static allocations and use a common
-        visibility-aware dispatch.
+        initialize allocations and use common visibility filtering.
+        SLSQP reoptimizes dynamically by default using fixed-reference
+        planning physics; set slsqp_static_opt_times=True for static mode.
         """
         return scheduling.configure_life_chronological_policy(
             self,
@@ -754,6 +756,7 @@ class LIFESurveySimulation(SurveySimulation):
             random_seed=random_seed,
             n_bins=n_bins,
             objective=objective,
+            slsqp_static_opt_times=slsqp_static_opt_times,
         )
 
     def configure_life_lookahead(self, depth=1, beam_width=8):
@@ -1046,6 +1049,10 @@ class LIFESurveySimulation(SurveySimulation):
     def _life_future_actions(self, now, visited, covered=None):
         """Find the next feasible epoch, including forced waiting."""
         config = self._life_lookahead_config
+
+        if (config.get("policy") == "slsqp"
+                and not config.get("slsqp_static_opt_times", True)):
+            return scheduling.slsqp_future_actions(self, now, visited)
 
         if covered is None:
             covered = config.get("covered")
