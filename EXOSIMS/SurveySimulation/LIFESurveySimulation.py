@@ -770,9 +770,9 @@ class LIFESurveySimulation(SurveySimulation):
     ):
         """Configure a chronological LIFE scheduling policy.
 
-        Greedy and randomized scheduling share the Lookahead
-        exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
-        initialize allocations and use common visibility filtering.
+        Greedy and randomized scheduling use fixed reference
+        integration times. Allocation-based policies initialize
+        exposure allocations and apply visibility filtering.
         SLSQP reoptimizes dynamically by default using fixed-reference
         planning physics; set slsqp_static_opt_times=True for static mode.
         """

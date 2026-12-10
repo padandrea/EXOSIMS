@@ -1067,6 +1067,163 @@ def refine_life_slsqp(self, budget, mode, initial, n_bins=400,
 # AYO - Sacrifice and redistribution
 # ============================================================
 
+def refine_probability_allocation(
+    self, budget, mode, initial, thresholds, n_bins=400
+):
+    """Improve expected yield while preserving probability coverage."""
+    TL = self.TargetList
+    comp = self.Completeness
+
+    initial_days, thresholds = _joint_probability_inputs(
+        initial.to_value(u.day), thresholds
+    )
+
+    indices = np.flatnonzero(initial_days > 0)
+
+    if indices.size == 0:
+        return initial.copy()
+
+    total = float(budget.to_value(u.day))
+
+    overhead = float(
+        (
+            self.Observatory.settlingTime
+            + mode["syst"]["ohTime"]
+        ).to_value(u.day)
+    )
+
+    multiplier = float(mode["timeMultiplier"])
+
+    available = (
+        total - overhead * indices.size
+    ) / multiplier
+
+    upper = min(
+        available,
+        self.OpticalSystem.intCutoff.to_value(u.day)
+        / multiplier,
+    )
+
+    t0 = initial_days[indices].copy()
+
+    if t0.sum() > available + 1e-9:
+        raise RuntimeError(
+            "Probability allocation exceeds budget."
+        )
+
+    active_thresholds = thresholds[indices]
+
+    detected = active_thresholds <= t0[:, None]
+
+    minimum_times = np.max(
+        np.where(detected, active_thresholds, 0.0),
+        axis=1,
+        initial=0.0,
+    )
+
+    minimum = (0.1 * u.s).to_value(u.day)
+
+    lower = np.maximum(
+        minimum_times,
+        np.minimum(t0, minimum),
+    )
+
+    if available - lower.sum() <= 1e-10:
+        return initial.copy()
+
+    previous_config = getattr(
+        comp, "_continuous_completeness_config", None
+    )
+
+    try:
+        comp.configure_continuous_completeness(
+            max_time=upper * u.day,
+            n_bins=n_bins,
+        )
+
+        result = minimize(
+            lambda t: self.life_expected_yield_objective(
+                t, indices, mode
+            ),
+            t0,
+            jac=True,
+            method="SLSQP",
+            bounds=[
+                (float(lo), upper)
+                for lo in lower
+            ],
+            constraints={
+                "type": "ineq",
+                "fun": lambda t: available - t.sum(),
+                "jac": lambda t: -np.ones_like(t),
+            },
+            options={
+                "maxiter": 60,
+                "ftol": 1e-3,
+            },
+        )
+
+    finally:
+        if previous_config is None:
+            comp.configure_continuous_completeness()
+        else:
+            seconds, previous_bins = previous_config
+
+            comp.configure_continuous_completeness(
+                max_time=seconds * u.s,
+                n_bins=previous_bins,
+            )
+
+    if not result.success:
+        return initial.copy()
+
+    optimized = np.asarray(result.x, dtype=float)
+
+    if (
+        optimized.shape != t0.shape
+        or np.any(~np.isfinite(optimized))
+        or np.any(optimized < lower)
+        or np.any(optimized > upper)
+        or optimized.sum() > available + 1e-10
+    ):
+        return initial.copy()
+
+    candidate = initial_days.copy()
+    candidate[indices] = optimized
+
+    original_probability = exact_joint_probability(
+        initial_days, thresholds
+    )
+
+    candidate_probability = exact_joint_probability(
+        candidate, thresholds
+    )
+
+    if candidate_probability < original_probability:
+        return initial.copy()
+
+    def exact_expected_yield(times):
+        statistics = comp.get_ppop_detection_statistics(
+            times * u.day,
+            TL,
+            indices,
+            mode,
+            continuous=False,
+        )
+
+        return float(
+            np.sum(statistics["expected_detections"])
+        )
+
+    if (
+        exact_expected_yield(optimized)
+        <= exact_expected_yield(t0)
+    ):
+        return initial.copy()
+
+    return candidate * u.day
+
+
 def allocate_ayo(
     curves,
     options,
@@ -1642,6 +1799,15 @@ def configure_life_chronological_policy(
                 n_bins=n_bins,
                 objective="P",
                 thresholds=thresholds,
+            )
+
+            allocation = refine_probability_allocation(
+                self,
+                budget * u.day,
+                mode,
+                allocation,
+                thresholds,
+                n_bins=n_bins,
             ).to_value(u.day)
 
     else:

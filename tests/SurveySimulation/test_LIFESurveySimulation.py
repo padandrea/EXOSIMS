@@ -1070,6 +1070,106 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 self.assertIsNone(epoch)
                 self.assertEqual(actions, [])
 
+    def test_life_slsqp_secondary_allocation(self):
+        """Improve exact yield without losing probability coverage."""
+        from EXOSIMS.util.LIFEScheduling import (
+            exact_joint_probability,
+            refine_probability_allocation,
+        )
+
+        sim = LIFESurveySimulation.__new__(
+            LIFESurveySimulation
+        )
+
+        mode = {
+            "timeMultiplier": 1.0,
+            "syst": {"ohTime": 0.05 * u.day},
+        }
+
+        sim.TargetList = SimpleNamespace(
+            nStars=2,
+            filter_mode=mode,
+        )
+
+        sim.Observatory = SimpleNamespace(
+            settlingTime=0.05 * u.day,
+        )
+
+        sim.OpticalSystem = SimpleNamespace(
+            intCutoff=10.0 * u.day,
+        )
+
+        sim.Completeness = Mock()
+        sim.Completeness._continuous_completeness_config = None
+
+        thresholds = np.array([
+            [1.0, np.inf],
+            [np.inf, 1.0],
+        ])
+
+        initial = np.array([1.0, 1.0]) * u.day
+
+        weights = np.array([2.0, 1.0])
+
+        def statistics(
+            intTimes, TL, sInds, mode, *, continuous
+        ):
+            days = intTimes.to_value(u.day)
+            w = weights[sInds]
+
+            if continuous:
+                expected = w * days
+            else:
+                expected = (
+                    0.5 * (days >= 1.0)
+                    + 0.5
+                    * (sInds == 0)
+                    * (days >= 1.8)
+                )
+
+            return {
+                "expected_detections": expected,
+                "d_expected_detections_dt": w / u.day,
+            }
+
+        sim.Completeness.get_ppop_detection_statistics.side_effect = (
+            statistics
+        )
+
+        allocation = refine_probability_allocation(
+            sim,
+            3.2 * u.day,
+            mode,
+            initial,
+            thresholds,
+        ).to_value(u.day)
+
+        np.testing.assert_allclose(
+            allocation,
+            [2.0, 1.0],
+            atol=1e-8,
+            rtol=0,
+        )
+
+        self.assertEqual(
+            exact_joint_probability(
+                allocation, thresholds
+            ),
+            1.0,
+        )
+
+        charged = (
+            allocation.sum()
+            + 0.1 * np.count_nonzero(allocation)
+        )
+
+        self.assertLessEqual(charged, 3.2 + 1e-9)
+
+        np.testing.assert_array_equal(
+            initial.to_value(u.day),
+            [1.0, 1.0],
+        )
+
     def test_life_slsqp_expected_yield_fallback(self):
         """Preserve probability priority during dynamic optimization."""
         survey, mode = self._make_life_scheduler()
