@@ -914,9 +914,12 @@ class LIFESurveySimulation(SurveySimulation):
             "planning_matrices": planning_matrices,
         }
 
-    def _life_lookahead_actions(self, now, visited):
+    def _life_lookahead_actions(self, now, visited, covered=None):
         """Return feasible target and exposure choices at a future epoch."""
         config = self._life_lookahead_config
+
+        if covered is None:
+            covered = config.get("covered")
 
         grid = config["grid"]
         overhead = config["overhead"]
@@ -960,13 +963,45 @@ class LIFESurveySimulation(SurveySimulation):
             if n == 0:
                 continue
 
-            # Consider the most efficient exposure and the exposure
-            # with the highest feasible expected detection count.
-            best_rate = int(np.argmax(rates[:n]))
+            # Retain the existing E candidate-selection rule.
+            if covered is None:
+                candidate_rewards = rewards[:n]
+                candidate_rates = rates[:n]
+                best_reward = n - 1
 
-            for j in sorted({best_rate, n - 1}):
+            else:
+                # Exact marginal P for all feasible exposure thresholds.
+                first = config["coverage_thresholds"][sInd]
+
+                uncovered = np.sort(first[~covered])
+
+                candidate_rewards = (
+                    np.searchsorted(
+                        uncovered,
+                        times[:n],
+                        side="right",
+                    ) / covered.size
+                )
+
+                if candidate_rewards[-1] == 0:
+                    continue
+
+                candidate_rates = candidate_rewards / (
+                    overhead + multiplier * times[:n]
+                )
+
+                # Do not extend exposure beyond P saturation.
+                best_reward = int(np.searchsorted(
+                    candidate_rewards,
+                    candidate_rewards[-1],
+                    side="left",
+                ))
+
+            best_rate = int(np.argmax(candidate_rates))
+
+            for j in sorted({best_rate, best_reward}):
                 exposure = float(times[j])
-                reward = float(rewards[j])
+                reward = float(candidate_rewards[j])
                 cost = overhead + multiplier * exposure
 
                 actions.append((sInd, exposure, cost, reward))
@@ -982,14 +1017,36 @@ class LIFESurveySimulation(SurveySimulation):
 
         return actions
 
-    def _life_future_actions(self, now, visited):
+    def _life_future_actions(self, now, visited, covered=None):
         """Find the next feasible epoch, including forced waiting."""
-        actions = self._life_lookahead_actions(now, visited)
+        config = self._life_lookahead_config
+
+        if covered is None:
+            covered = config.get("covered")
+
+        actions = self._life_lookahead_actions(
+            now, visited, covered=covered
+        )
 
         if actions:
             return now, actions
 
-        config = self._life_lookahead_config
+        if covered is not None:
+            # Avoid scanning future epochs when no remaining target
+            # can cover an additional universe at any candidate time.
+            if not any(
+                i not in visited
+                and option[0].size > 0
+                and np.any(
+                    ~covered
+                    & (
+                        config["coverage_thresholds"][i]
+                        <= option[0][-1]
+                    )
+                )
+                for i, option in enumerate(config["options"])
+            ):
+                return None, []
 
         if not any(
             i not in visited and option[0].size > 0
@@ -1007,6 +1064,7 @@ class LIFESurveySimulation(SurveySimulation):
             actions = self._life_lookahead_actions(
                 float(epoch),
                 visited,
+                covered=covered,
             )
 
             if actions:
@@ -1080,6 +1138,11 @@ class LIFESurveySimulation(SurveySimulation):
 
         if valid.size != 1:
             raise RuntimeError("Lookahead failed the native keepout check.")
+
+        if "covered" in config:
+            config["covered"] |= (
+                config["coverage_thresholds"][sInd] <= exposure
+            )
 
         self.starVisits[sInd] += 1
 

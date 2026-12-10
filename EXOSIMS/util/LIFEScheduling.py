@@ -776,14 +776,18 @@ def select_random_reference(actions, config):
 # ============================================================
 
 def select_lookahead(self, now, visited, config):
-    """Run the existing bounded beam search."""
-    # State: end time, visited targets, total reward, first action.
-    beam = [(now, frozenset(visited), 0.0, None)]
+    """Run bounded beam search for expected yield or joint probability."""
+    # State: time, visited targets, reward, first action, coverage.
+    coverage = config.get("covered")
+
+    beam = [
+        (now, frozenset(visited), 0.0, None, coverage)
+    ]
 
     terminal = []
 
     def rank(state):
-        end, _, reward, first = state
+        end, _, reward, first, _ = state
 
         return (
             -reward / (end - now),
@@ -795,20 +799,38 @@ def select_lookahead(self, now, visited, config):
     for _ in range(config["depth"]):
         expanded = []
 
-        for current, used, reward, first in beam:
+        for current, used, reward, first, covered in beam:
             epoch, actions = self._life_future_actions(
                 current,
                 used,
+                covered=covered,
             )
 
             if not actions:
                 if first is not None:
-                    terminal.append((current, used, reward, first))
+                    terminal.append(
+                        (current, used, reward, first, covered)
+                    )
 
                 continue
 
             for action in actions[: config["beam_width"]]:
-                sInd, _, cost, gain = action
+                sInd, exposure, cost, gain = action
+
+                next_covered = covered
+
+                if covered is not None:
+                    detected = (
+                        config["coverage_thresholds"][sInd]
+                        <= exposure
+                    )
+
+                    gain = mission_reward(
+                        detected, "P", covered
+                    )
+
+                    # Each hypothetical branch receives its own mask.
+                    next_covered = covered | detected
 
                 expanded.append(
                     (
@@ -816,6 +838,7 @@ def select_lookahead(self, now, visited, config):
                         used | {sInd},
                         reward + gain,
                         action if first is None else first,
+                        next_covered,
                     )
                 )
 
@@ -864,7 +887,9 @@ def configure_life_chronological_policy(
     if objective not in ("E", "P"):
         raise ValueError("Objective must be E or P.")
 
-    if objective == "P" and policy != "lifesimft_greedy":
+    if objective == "P" and policy not in (
+        "lifesimft_greedy", "lookahead"
+    ):
         raise NotImplementedError(
             "P optimization is not yet implemented for this policy."
         )
@@ -889,6 +914,18 @@ def configure_life_chronological_policy(
     mode = config["mode"]
 
     if policy == "lookahead":
+        if objective == "P":
+            # Preserve the original universe order.
+            thresholds = np.stack([
+                np.min(matrix, axis=1, initial=np.inf)
+                for matrix in config["planning_matrices"]
+            ])
+
+            config["coverage_thresholds"] = thresholds
+            config["covered"] = np.zeros(
+                thresholds.shape[1], dtype=bool
+            )
+
         return
 
     if policy == "random":

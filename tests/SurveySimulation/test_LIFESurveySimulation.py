@@ -851,6 +851,105 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
         survey.Observatory.keepout.assert_called_once()
 
+    def test_life_lookahead_probability_coverage(self):
+        """Track complementary universes without double counting."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 2.25 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([2.25]) * u.day
+
+        grid = np.arange(0.0, 2.5, 0.25)
+
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        survey.koMaps["nuller"] = np.ones(
+            (4, grid.size), dtype=bool
+        )
+
+        matrices = [
+            np.array([[1], [1], [np.inf], [np.inf]]) * u.day,
+            np.array([[1], [1], [np.inf], [np.inf]]) * u.day,
+            np.array([[np.inf], [np.inf], [1], [1]]) * u.day,
+            np.empty((4, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        for depth in (1, 2, 3):
+            with self.subTest(depth=depth):
+                survey.starVisits[:] = 0
+
+                tk.currentTimeNorm = 0.0 * u.day
+                tk.currentTimeAbs = tk.missionStart.copy()
+
+                survey.configure_life_chronological_policy(
+                    policy="lookahead",
+                    depth=depth,
+                    objective="P",
+                )
+
+                config = survey._life_lookahead_config
+
+                action = survey._life_lookahead_search(
+                    0.0, frozenset()
+                )
+
+                self.assertEqual(action[0], 0)
+
+                # Hypothetical search must not mutate mission state.
+                self.assertFalse(np.any(config["covered"]))
+                self.assertFalse(np.any(survey.starVisits))
+
+                _, sInd, exposure, _ = survey.next_target(
+                    None, mode
+                )
+
+                self.assertEqual(sInd, 0)
+
+                np.testing.assert_array_equal(
+                    config["covered"],
+                    [True, True, False, False],
+                )
+
+                # Advance mock time by the executed observation.
+                tk.currentTimeNorm = exposure.copy()
+                tk.currentTimeAbs = tk.missionStart + exposure
+
+                actions = survey._life_lookahead_actions(
+                    exposure.to_value(u.day),
+                    frozenset({0}),
+                )
+
+                # Star B adds no probability; star C covers the rest.
+                self.assertEqual(
+                    {action[0] for action in actions},
+                    {2},
+                )
+
+                _, sInd, exposure, _ = survey.next_target(
+                    0, mode
+                )
+
+                self.assertEqual(sInd, 2)
+
+                self.assertTrue(np.all(config["covered"]))
+
+                epoch, actions = survey._life_future_actions(
+                    2.0, frozenset({0, 2})
+                )
+
+                self.assertIsNone(epoch)
+                self.assertEqual(actions, [])
+
     def test_life_lookahead_closing_visibility_window(self):
         """Verify that lookahead can preserve a closing visibility window."""
         survey, mode = self._make_life_scheduler()
@@ -949,6 +1048,9 @@ class TestLIFESurveySimulation(unittest.TestCase):
             ("lookahead", 2, "E"),
             ("lookahead", 3, "E"),
             ("lookahead", 5, "E"),
+            ("lookahead", 1, "P"),
+            ("lookahead", 2, "P"),
+            ("lookahead", 3, "P"),
             ("slsqp", 1, "E"),
             ("ayo", 1, "E"),
             ("random", 1, "E"),
