@@ -517,12 +517,40 @@ class LIFESurveySimulation(SurveySimulation):
                     ),
                 )
 
+            policy = config.get("policy")
+
+            if (
+                config["objective"] == "P"
+                and (
+                    policy in ("ayo", "lifesimft_greedy")
+                    or (
+                        policy == "slsqp"
+                        and config.get(
+                            "slsqp_static_opt_times", True
+                        )
+                    )
+                )
+            ):
+                epoch, actions, _ = (
+                    scheduling.static_probability_actions(
+                        self, now, visited
+                    )
+                )
+
+                if not actions or epoch <= now:
+                    return False
+
+                return TK.allocate_time(
+                    (epoch - now) * u.day,
+                    addExoplanetObsTime=(
+                        self.defaultAddExoplanetObsTime
+                    ),
+                )
+
             epoch, actions = self._life_future_actions(
                 now,
                 visited,
             )
-
-            policy = config.get("policy")
 
             dynamic_slsqp = (
                 policy == "slsqp"
@@ -989,6 +1017,8 @@ class LIFESurveySimulation(SurveySimulation):
             options.append((times, rewards, rates))
 
         self._life_lookahead_config = {
+            "policy": "lookahead",
+            "objective": "E",
             "depth": depth,
             "beam_width": beam_width,
             "mode": mode,

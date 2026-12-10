@@ -1727,6 +1727,113 @@ class TestLIFESurveySimulation(unittest.TestCase):
             [1.0, 0.5, 0.0, 0.0],
         )
 
+    def test_life_static_probability_priority(self):
+        """Prioritize marginal probability before expected yield."""
+        from EXOSIMS.util.LIFEScheduling import (
+            static_probability_actions,
+        )
+
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 5.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([5.0]) * u.day
+
+        grid = np.arange(0.0, 5.25, 0.25)
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        visible = np.ones((4, grid.size), dtype=bool)
+        visible[2, grid < 2.0] = False
+
+        survey.koMaps["nuller"] = visible
+
+        survey.TargetList.Name = np.array([
+            "0", "1", "2", "3"
+        ])
+
+        survey.Completeness.PlanetPopulation = SimpleNamespace(
+            get_ppop_star_id=int
+        )
+
+        matrices = [
+            np.array([[1.0], [np.inf]]) * u.day,
+            np.array([[0.5], [np.inf]]) * u.day,
+            np.array([[np.inf], [1.0]]) * u.day,
+            np.empty((2, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        allocation = np.array([1.0, 0.5, 1.0, 0.0])
+
+        with patch(
+            "EXOSIMS.util.LIFEScheduling.allocate_greedy",
+            return_value=allocation,
+        ):
+            survey.configure_life_chronological_policy(
+                policy="lifesimft_greedy",
+                objective="P",
+            )
+
+        config = survey._life_lookahead_config
+
+        config["covered"][:] = [True, False]
+
+        # Star 1 is immediately available but adds no P.
+        # Star 2 becomes available later and improves P.
+        self.assertIsNone(
+            survey._life_lookahead_search(
+                1.0, frozenset({0})
+            )
+        )
+
+        epoch, actions, recovered = static_probability_actions(
+            survey, 1.0, frozenset({0})
+        )
+
+        self.assertGreater(epoch, 2.0)
+        self.assertEqual(actions[0][0], 2)
+        self.assertFalse(recovered)
+
+        # Hypothetical searches must not change coverage.
+        np.testing.assert_array_equal(
+            config["covered"],
+            [True, False],
+        )
+
+        # After saturation, the remaining allocated star
+        # must be observed for expected yield.
+        config["covered"][:] = True
+
+        action = survey._life_lookahead_search(
+            3.5, frozenset({0, 2})
+        )
+
+        self.assertIsNotNone(action)
+        self.assertEqual(action[0], 1)
+        self.assertAlmostEqual(action[1], 0.5)
+
+        self.assertEqual(config["objective"], "P")
+
+        np.testing.assert_array_equal(
+            config["planned_allocation"],
+            allocation,
+        )
+
+        self.assertIsNone(
+            survey._life_lookahead_search(
+                4.25, frozenset({0, 1, 2})
+            )
+        )
+
     def test_life_chronological_recovery(self):
         """Recover productive unvisited targets after allocation failure."""
         from EXOSIMS.util.LIFEScheduling import (

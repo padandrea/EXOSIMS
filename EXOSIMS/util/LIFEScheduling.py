@@ -1673,6 +1673,17 @@ def configure_life_chronological_policy(
     config["policy"] = policy
     config["objective"] = objective
 
+    if objective == "P":
+        thresholds = np.stack([
+            np.min(matrix, axis=1, initial=np.inf)
+            for matrix in config["planning_matrices"]
+        ])
+
+        config["coverage_thresholds"] = thresholds
+        config["covered"] = np.zeros(
+            thresholds.shape[1], dtype=bool
+        )
+
     if not isinstance(recover_unused_time, (bool, np.bool_)):
         raise ValueError("Recovery configuration must be boolean.")
 
@@ -1707,18 +1718,6 @@ def configure_life_chronological_policy(
     mode = config["mode"]
 
     if policy == "lookahead":
-        if objective == "P":
-            # Preserve the original universe order.
-            thresholds = np.stack([
-                np.min(matrix, axis=1, initial=np.inf)
-                for matrix in config["planning_matrices"]
-            ])
-
-            config["coverage_thresholds"] = thresholds
-            config["covered"] = np.zeros(
-                thresholds.shape[1], dtype=bool
-            )
-
         return
 
     if policy in ("greedy", "random"):
@@ -1915,14 +1914,7 @@ def configure_life_chronological_policy(
         if not isinstance(random_seed, (int, np.integer)) or random_seed < 0:
             raise ValueError("SLSQP tie seed must be a nonnegative integer.")
         config["slsqp_random_seed"] = int(random_seed)
-        if objective == "P":
-            config["coverage_thresholds"] = np.stack([
-                np.min(matrix, axis=1, initial=np.inf)
-                for matrix in config["planning_matrices"]
-            ])
-            config["covered"] = np.zeros(
-                config["coverage_thresholds"].shape[1], dtype=bool
-            )
+
 
     statistics = comp.get_ppop_detection_statistics(
         allocation * u.day,
@@ -2280,6 +2272,52 @@ def slsqp_recovery_actions(
     return epoch, actions, bool(actions)
 
 
+def static_probability_actions(self, now, visited):
+    """Search allocated and recovery exposures in objective order."""
+    config = self._life_lookahead_config
+
+    epoch, actions = self._life_future_actions(
+        now,
+        visited,
+    )
+
+    if actions:
+        return epoch, actions, False
+
+    if "recovery_options" in config:
+        epoch, actions = recovery_future_actions(
+            self,
+            now,
+            visited,
+            objective="P",
+        )
+
+        if actions:
+            return epoch, actions, True
+
+    epoch, actions = self._life_future_actions(
+        now,
+        visited,
+        expected_yield=True,
+    )
+
+    if actions:
+        return epoch, actions, False
+
+    if "recovery_options" in config:
+        epoch, actions = recovery_future_actions(
+            self,
+            now,
+            visited,
+            objective="E",
+        )
+
+        if actions:
+            return epoch, actions, True
+
+    return None, [], False
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
@@ -2329,6 +2367,26 @@ def _life_lookahead_search(self, now, visited):
         return select_slsqp_target(actions, config, visited)
 
     policy = config.get("policy", "lookahead")
+
+    if (
+        config["objective"] == "P"
+        and policy in ("ayo", "lifesimft_greedy", "slsqp")
+    ):
+        epoch, actions, recovered = static_probability_actions(
+            self, now, visited
+        )
+
+        if not actions or epoch > now + 1e-9:
+            return None
+
+        config["recovery_active"] = recovered
+
+        if policy == "slsqp" and not recovered:
+            return select_slsqp_target(
+                actions, config, visited
+            )
+
+        return actions[0]
 
     actions = self._life_lookahead_actions(
         now,
