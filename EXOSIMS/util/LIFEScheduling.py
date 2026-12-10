@@ -53,6 +53,132 @@ def mission_reward(counts, objective="E", covered=None):
     return float(np.mean(detected))
 
 
+def _joint_probability_inputs(t, thresholds):
+    """Validate integration times and aligned universe thresholds."""
+    t = np.asarray(t, dtype=float)
+    thresholds = np.asarray(thresholds, dtype=float)
+
+    if (
+        t.ndim != 1
+        or thresholds.ndim != 2
+        or thresholds.shape[0] != t.size
+        or thresholds.shape[1] == 0
+    ):
+        raise ValueError("Invalid joint probability dimensions.")
+
+    if np.any(~np.isfinite(t) | (t < 0)):
+        raise ValueError("Invalid integration times.")
+
+    if np.any(np.isnan(thresholds) | (thresholds <= 0)):
+        raise ValueError("Invalid detection thresholds.")
+
+    return t, thresholds
+
+
+def exact_joint_probability(t, thresholds):
+    """Return exact empirical mission-wide at-least-one probability.
+
+    Thresholds have shape (n_targets, n_universes) and contain
+    the earliest detection time in each target-universe pair.
+    """
+    t, thresholds = _joint_probability_inputs(t, thresholds)
+
+    covered = np.any(
+        thresholds <= t[:, None],
+        axis=0,
+    )
+
+    return mission_reward(covered, "P")
+
+
+def smooth_joint_probability(t, thresholds, width):
+    """Return smooth joint probability, gradient and removal losses.
+
+    Integration times, thresholds and smoothing width use the
+    same time unit. The gradient uses its reciprocal unit.
+
+    Each finite threshold is replaced by a cubic smoothstep
+    centered on that threshold. Its half-width is limited to
+    half the threshold, ensuring zero reward at zero exposure.
+
+    Universe identities remain aligned. The product of smooth
+    survival indicators approximates the exact logical union.
+    It is not a physical independence assumption.
+
+    Returns:
+        probability: scalar smooth mission-wide probability.
+        gradient: derivative with respect to each exposure.
+        losses: probability reduction from removing each target.
+
+    Prefix and suffix products avoid division by zero when
+    individual detection indicators reach unity.
+    """
+    t, thresholds = _joint_probability_inputs(t, thresholds)
+
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError("Invalid probability smoothing width.")
+
+    n = t.size
+
+    if n == 0:
+        return 0.0, np.zeros(0), np.zeros(0)
+
+    finite = np.isfinite(thresholds)
+    safe = np.where(finite, thresholds, 1.0)
+
+    half_width = np.minimum(
+        width / 2.0,
+        safe / 2.0,
+    )
+
+    x = np.clip(
+        (t[:, None] - safe + half_width)
+        / (2.0 * half_width),
+        0.0,
+        1.0,
+    )
+
+    q = np.where(
+        finite,
+        x * x * (3.0 - 2.0 * x),
+        0.0,
+    )
+
+    dq = np.where(
+        finite,
+        6.0 * x * (1.0 - x) / (2.0 * half_width),
+        0.0,
+    )
+
+    survival = 1.0 - q
+
+    # Probability of no detection for each universe.
+    none = np.prod(survival, axis=0)
+
+    probability = float(np.mean(1.0 - none))
+
+    # Product over all targets except the current target.
+    prefix = np.ones_like(survival)
+    suffix = np.ones_like(survival)
+
+    if n > 1:
+        prefix[1:] = np.cumprod(
+            survival[:-1], axis=0
+        )
+
+        suffix[:-1] = np.cumprod(
+            survival[:0:-1], axis=0
+        )[::-1]
+
+    others = prefix * suffix
+
+    gradient = np.mean(dq * others, axis=1)
+
+    losses = np.mean(q * others, axis=1)
+
+    return probability, gradient, losses
+
+
 # ============================================================
 # LIFEsimFT Greedy - E/P allocation
 # ============================================================

@@ -4,7 +4,12 @@ import unittest
 
 import numpy as np
 
-from EXOSIMS.util.LIFEScheduling import allocate_greedy, mission_reward
+from EXOSIMS.util.LIFEScheduling import (
+    allocate_greedy,
+    exact_joint_probability,
+    mission_reward,
+    smooth_joint_probability,
+)
 
 
 class TestLIFEScheduling(unittest.TestCase):
@@ -148,3 +153,170 @@ class TestLIFEGreedy(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             allocate_greedy([np.array([[0]])], 10.0)
+
+
+class TestLIFEJointProbability(unittest.TestCase):
+
+    def test_exact_joint_coverage(self):
+        thresholds = np.array([
+            [1, 1, np.inf, np.inf],
+            [1, 1, np.inf, np.inf],
+            [np.inf, np.inf, 1, 1],
+        ])
+
+        self.assertEqual(
+            exact_joint_probability([1, 1, 0], thresholds),
+            0.5,
+        )
+
+        self.assertEqual(
+            exact_joint_probability([1, 0, 1], thresholds),
+            1.0,
+        )
+
+    def test_analytical_probability_and_gradient(self):
+        thresholds = np.array([[2.0], [2.0]])
+
+        p, gradient, losses = smooth_joint_probability(
+            [2.0, 2.0], thresholds, width=1.0
+        )
+
+        self.assertAlmostEqual(p, 0.75)
+
+        np.testing.assert_allclose(
+            gradient, [0.75, 0.75]
+        )
+
+        np.testing.assert_allclose(
+            losses, [0.25, 0.25]
+        )
+
+    def test_gradient_against_finite_differences(self):
+        thresholds = np.array([
+            [1.0, 2.0, np.inf],
+            [1.4, 1.6, 2.5],
+            [2.1, np.inf, 1.9],
+        ])
+
+        t = np.array([1.2, 1.7, 2.0])
+        width = 1.0
+        eps = 1e-6
+
+        p, gradient, losses = smooth_joint_probability(
+            t, thresholds, width
+        )
+
+        numerical = np.zeros(t.size)
+
+        for i in range(t.size):
+            plus = t.copy()
+            minus = t.copy()
+
+            plus[i] += eps
+            minus[i] -= eps
+
+            p_plus = smooth_joint_probability(
+                plus, thresholds, width
+            )[0]
+
+            p_minus = smooth_joint_probability(
+                minus, thresholds, width
+            )[0]
+
+            numerical[i] = (
+                p_plus - p_minus
+            ) / (2.0 * eps)
+
+            removed = t.copy()
+            removed[i] = 0.0
+
+            p_removed = smooth_joint_probability(
+                removed, thresholds, width
+            )[0]
+
+            self.assertAlmostEqual(
+                losses[i], p - p_removed
+            )
+
+        np.testing.assert_allclose(
+            gradient,
+            numerical,
+            rtol=1e-6,
+            atol=1e-8,
+        )
+
+    def test_saturation_and_zero_survival(self):
+        thresholds = np.array([[1.0], [2.0]])
+
+        p, gradient, losses = smooth_joint_probability(
+            [3.0, 2.0], thresholds, width=1.0
+        )
+
+        self.assertAlmostEqual(p, 1.0)
+
+        np.testing.assert_allclose(
+            gradient, [0.0, 0.0]
+        )
+
+        np.testing.assert_allclose(
+            losses, [0.5, 0.0]
+        )
+
+        p, gradient, losses = smooth_joint_probability(
+            [3.0, 3.0], thresholds, width=1.0
+        )
+
+        self.assertAlmostEqual(p, 1.0)
+
+        np.testing.assert_allclose(losses, [0, 0])
+
+    def test_exact_limit_and_empty_populations(self):
+        thresholds = np.array([
+            [1.0, 2.0, np.inf],
+            [np.inf, 0.5, 2.0],
+        ])
+
+        t = np.array([1.25, 0.75])
+
+        p, gradient, losses = smooth_joint_probability(
+            t, thresholds, width=0.1
+        )
+
+        self.assertAlmostEqual(
+            p, exact_joint_probability(t, thresholds)
+        )
+
+        p, gradient, losses = smooth_joint_probability(
+            [0, 0], thresholds, width=1.0
+        )
+
+        self.assertEqual(p, 0.0)
+        np.testing.assert_array_equal(gradient, [0, 0])
+
+        p, gradient, losses = smooth_joint_probability(
+            [], np.empty((0, 3)), width=1.0
+        )
+
+        self.assertEqual(p, 0.0)
+        self.assertEqual(gradient.size, 0)
+        self.assertEqual(losses.size, 0)
+
+    def test_invalid_joint_probability_inputs(self):
+        for t, thresholds in (
+            ([-1], [[1]]),
+            ([1], [[0]]),
+            ([1], [[np.nan]]),
+            ([1], [[-np.inf]]),
+            ([1], [[1], [2]]),
+            ([1], np.empty((1, 0))),
+        ):
+            with self.subTest(t=t, thresholds=thresholds):
+                with self.assertRaises(ValueError):
+                    exact_joint_probability(t, thresholds)
+
+        for width in (0, -1, np.inf, np.nan):
+            with self.subTest(width=width):
+                with self.assertRaises(ValueError):
+                    smooth_joint_probability(
+                        [1], [[1]], width
+                    )
