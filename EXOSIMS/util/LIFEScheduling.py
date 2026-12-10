@@ -1,5 +1,7 @@
 """LIFE-specific scheduling and allocation algorithms."""
 
+from time import perf_counter, process_time
+
 import astropy.units as u
 import numpy as np
 from ortools.linear_solver import pywraplp
@@ -547,22 +549,67 @@ def initialize_life_bilp(
             )
 
     solver_objective.SetMaximization()
-    solver.SetTimeLimit(5 * 60 * 1000)
-
+    deadline = getattr(self, "_life_bilp_deadline", None)
+    limit_ms = 5 * 60 * 1000
+    if deadline is not None:
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
+            raise _LIFEBILPDeadline("LIFE initialization time budget exhausted.")
+        limit_ms = min(limit_ms, max(1, int(1000 * remaining)))
+    solver.SetTimeLimit(limit_ms)
+    started = perf_counter()
+    cpu_started = process_time()
     status = solver.Solve()
-
-    if status != pywraplp.Solver.OPTIMAL:
-        raise RuntimeError("LIFE BILP did not establish an optimal solution.")
-
-    selected = np.array([variable.solution_value() > 0.5 for variable in variables])
-
+    elapsed = perf_counter() - started
+    cpu_elapsed = process_time() - cpu_started
+    statuses = {
+        pywraplp.Solver.OPTIMAL: "OPTIMAL",
+        pywraplp.Solver.FEASIBLE: "FEASIBLE",
+        pywraplp.Solver.INFEASIBLE: "INFEASIBLE",
+        pywraplp.Solver.UNBOUNDED: "UNBOUNDED",
+        pywraplp.Solver.ABNORMAL: "ABNORMAL",
+        pywraplp.Solver.NOT_SOLVED: "NOT_SOLVED",
+    }
+    record = {
+        "stage": "fixed_time" if reference_times is None else "fixed_epsilon",
+        "objective": objective, "status": statuses.get(status, str(status)),
+        "solve_seconds": elapsed, "solve_cpu_seconds": cpu_elapsed,
+        "time_limit_seconds": limit_ms / 1000.0,
+        "candidate_targets": int(sInds.size), "incumbent": None,
+        "best_bound": None, "absolute_gap": None, "relative_gap": None,
+    }
+    if getattr(self, "_life_bilp_diagnostics", None) is None:
+        self._life_bilp_diagnostics = []
+    self._life_bilp_diagnostics.append(record)
+    if status == pywraplp.Solver.NOT_SOLVED:
+        raise _LIFEBILPNoIncumbent("LIFE BILP found no verified incumbent.")
+    if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        raise RuntimeError(f"LIFE BILP failed: {record['status']}.")
+    if not solver.VerifySolution(1e-7, False):
+        raise RuntimeError("LIFE BILP incumbent failed solver verification.")
+    values = np.array([v.solution_value() for v in variables])
+    if np.any(~np.isfinite(values)) or np.any(np.abs(values - np.rint(values)) > 1e-7):
+        raise RuntimeError("LIFE BILP returned nonintegral target decisions.")
+    selected = values > 0.5
     selected_indices = sInds[selected]
-
     if np.sum(costs[selected_indices]) > total + 1e-10:
         raise RuntimeError("LIFE BILP exceeded the observing budget.")
-
     allocation[selected_indices] = times[selected_indices]
-
+    # Compute the incumbent value from the returned binary allocation, not
+    # solely the auxiliary coverage variables of a time-limited solver.
+    incumbent = (float(np.sum(rewards[selected])) if objective == "E"
+                 else exact_joint_probability(allocation, thresholds))
+    bound = float(solver_objective.BestBound())
+    if objective == "P":
+        bound = min(bound, 1.0)
+    if status == pywraplp.Solver.OPTIMAL:
+        bound = incumbent
+    record["incumbent"] = incumbent
+    if np.isfinite(bound) and bound >= incumbent - 1e-7:
+        gap = max(0.0, bound - incumbent)
+        record.update(best_bound=max(bound, incumbent), absolute_gap=gap,
+                      relative_gap=gap / abs(incumbent) if incumbent else
+                      (0.0 if gap == 0 else None))
     return allocation * u.day
 
 
@@ -658,7 +705,52 @@ def life_fixed_epsilon_times(curves, epsilon):
     return np.asarray(times, dtype=float)
 
 
+class _LIFEBILPDeadline(RuntimeError):
+    """Overall initialization deadline reached."""
+
+
+class _LIFEBILPNoIncumbent(RuntimeError):
+    """CBC has not returned a feasible incumbent."""
+
+
+class _LIFEPSeedSaturated(Exception):
+    """Exact empirical probability has reached its upper bound."""
+
+
 def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
+                          thresholds=None):
+    """Bound the seed search and preserve per-solve diagnostics, even on failure.
+
+    The default total initialization budget is 300 seconds. An individual
+    CBC solve receives at most the remaining budget. P=1 is an exact upper
+    bound, so no additional seed search is required after it is attained.
+    """
+    started = perf_counter()
+    cpu_started = process_time()
+    previous_deadline = getattr(self, "_life_bilp_deadline", None)
+    self._life_bilp_deadline = started + 300.0
+    self._life_bilp_diagnostics = []
+    self._life_slsqp_initialization = None
+    try:
+        return _initialize_life_slsqp_bounded(
+            self, budget, mode, n_bins=n_bins, objective=objective,
+            thresholds=thresholds,
+        )
+    finally:
+        if self._life_slsqp_initialization is None:
+            self._life_slsqp_initialization = {"termination": "failed"}
+        self._life_slsqp_initialization.update(
+            initialization_wall_seconds=perf_counter() - started,
+            initialization_cpu_seconds=process_time() - cpu_started,
+            initialization_limit_seconds=300.0,
+            bilp_calls=list(self._life_bilp_diagnostics),
+            bilp_solve_seconds=sum(r["solve_seconds"] for r in self._life_bilp_diagnostics),
+            bilp_solve_cpu_seconds=sum(r["solve_cpu_seconds"] for r in self._life_bilp_diagnostics),
+        )
+        self._life_bilp_deadline = previous_deadline
+
+
+def _initialize_life_slsqp_bounded(self, budget, mode, n_bins=400, objective="E",
                           thresholds=None):
     """Select the better of fixed-time and fixed-epsilon BILP seeds.
 
@@ -713,18 +805,30 @@ def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
     def evaluate(epsilon):
         nonlocal best, best_score, best_epsilon
         epsilon = float(epsilon)
+        if perf_counter() >= self._life_bilp_deadline:
+            raise _LIFEBILPDeadline("LIFE initialization time budget exhausted.")
         if epsilon not in cache:
             times = life_fixed_epsilon_times(curves, epsilon)
-            allocation = self.initialize_life_bilp(
-                budget, mode, objective=objective, thresholds=thresholds,
-                reference_times=times * u.day,
-            )
+            try:
+                allocation = self.initialize_life_bilp(
+                    budget, mode, objective=objective, thresholds=thresholds,
+                    reference_times=times * u.day,
+                )
+            except _LIFEBILPNoIncumbent:
+                # The fixed-time seed is already feasible. Skip only this
+                # unproductive trial, not unexpected solver/model failures.
+                cache[epsilon] = 0.0
+                records.append({"epsilon_per_day": epsilon, "reward": None,
+                                "targets": None, "status": "no_incumbent"})
+                return 0.0
             score = exact(allocation)
             cache[epsilon] = score
             records.append({"epsilon_per_day": epsilon, "reward": score,
                             "targets": int(np.count_nonzero(allocation.value))})
             if score > best_score:
                 best, best_score, best_epsilon = allocation.copy(), score, epsilon
+            if objective == "P" and best_score == 1.0:
+                raise _LIFEPSeedSaturated
         return -cache[epsilon]
 
     # Upstream uses [0,7], empirically chosen for its coronagraph. For LIFE,
@@ -740,14 +844,21 @@ def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
     positive = sorted(p for p in peaks if p > 0)
     epsilon_max = positive[-2] if len(positive) >= 2 else (positive[-1] if positive else 0.0)
     result = None
-    if epsilon_max > 0:
-        evaluate(0.0)
-        evaluate(epsilon_max)
-        result = minimize_scalar(evaluate, method="bounded", bounds=(0.0, epsilon_max),
-                                 options={"xatol": 1e-3, "maxiter": 60})
-        evaluate(result.x)
-        if not result.success:
-            raise RuntimeError(f"LIFE fixed-epsilon search failed: {result.message}")
+    termination = "no_positive_gradient"
+    try:
+        if objective == "P" and best_score == 1.0:
+            raise _LIFEPSeedSaturated
+        if epsilon_max > 0:
+            evaluate(0.0)
+            evaluate(epsilon_max)
+            result = minimize_scalar(evaluate, method="bounded", bounds=(0.0, epsilon_max),
+                                     options={"xatol": 1e-3, "maxiter": 60})
+            evaluate(result.x)
+            termination = "scalar_converged" if result.success else "scalar_iteration_limit"
+    except _LIFEPSeedSaturated:
+        termination = "probability_saturated"
+    except _LIFEBILPDeadline:
+        termination = "time_budget"
     self._life_slsqp_initialization = {
         "fixed_time_reward": fixed_score,
         "selected_reward": best_score,
@@ -755,6 +866,7 @@ def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
         "epsilon_per_day": best_epsilon,
         "epsilon_max_per_day": epsilon_max,
         "epsilon_search_success": None if result is None else bool(result.success),
+        "termination": termination,
         "epsilon_trials": records,
     }
     return best
