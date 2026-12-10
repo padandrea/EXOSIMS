@@ -864,11 +864,23 @@ def optimize_life_expected_yield(
 # AYO - Sacrifice and redistribution
 # ============================================================
 
-def allocate_ayo(curves, options, budget, overhead, multiplier):
-    """Sacrifice inefficient targets and redistribute time by marginal yield.
+def allocate_ayo(
+    curves,
+    options,
+    budget,
+    overhead,
+    multiplier,
+    objective="E",
+    thresholds=None,
+):
+    """Sacrifice inefficient targets and redistribute time by marginal E/P.
 
-    ``curves`` are native expected-count PCHIP interpolants, with time in
-    seconds. ``options`` are exact threshold times (days), cumulative counts
+    For E, curves contain native expected-count PCHIP interpolants.
+    For P, curves contain marginal target-probability interpolants
+    used only to initialize the allocation. Joint probability is
+    evaluated using aligned universe thresholds.
+
+    Interpolants use time in seconds; thresholds use days. ``options`` are exact threshold times (days), cumulative counts
     per universe, and efficiencies from the same planning population.
     All resource arguments are in days except the dimensionless multiplier.
     The result is science integration time in days for every target.
@@ -879,6 +891,15 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
     visited. No keepout or chronological decisions are made here.
     """
     n = len(curves)
+
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
+    if objective == "P":
+        _, thresholds = _joint_probability_inputs(
+            np.zeros(n), thresholds
+        )
+
     if n != len(options) or not np.isfinite(budget) or budget < 0:
         raise ValueError("Invalid AYO inputs.")
     if not np.isfinite(overhead) or overhead < 0:
@@ -911,7 +932,18 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
             return ((3 * a * dx + 2 * b) * dx + c) * 86400.0
         return ((a * dx + b) * dx + c) * dx + d
 
+    def smooth_total(t):
+        if objective == "P":
+            return smooth_joint_probability(
+                t, thresholds, step
+            )[0]
+
+        return float(smooth(t).sum())
+
     def exact(t):
+        if objective == "P":
+            return exact_joint_probability(t, thresholds)
+
         total = 0.0
         for exposure, (times, rewards, _) in zip(t, options):
             j = np.searchsorted(times, exposure, side="right")
@@ -924,7 +956,18 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
 
     def sacrifice(t):
         active = np.flatnonzero(t > 0)
-        efficiency = smooth(t)[active] / (overhead + multiplier * t[active])
+
+        if objective == "P":
+            _, _, losses = smooth_joint_probability(
+                t, thresholds, step
+            )
+        else:
+            losses = smooth(t)
+
+        efficiency = losses[active] / (
+            overhead + multiplier * t[active]
+        )
+
         victim = active[np.argmin(efficiency)]
         t[victim] = 0.0
 
@@ -941,7 +984,14 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
             feasible = active & (increments > 1e-10)
             if not np.any(feasible):
                 break
-            gradient = np.maximum(smooth(t, derivative=True), 0)
+            if objective == "P":
+                _, gradient, _ = smooth_joint_probability(
+                    t, thresholds, step
+                )
+            else:
+                gradient = smooth(t, derivative=True)
+
+            gradient = np.maximum(gradient, 0)
             gradient[~feasible] = -np.inf
             i = int(np.argmax(gradient))
             if gradient[i] <= 0:
@@ -949,7 +999,7 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
             t[i] += increments[i]
         return t
 
-    # Seed at peak expected yield per charged time on the common grid.
+    # Seed at peak marginal target reward per charged time.
     positive = edges[1:] / 86400.0
     grid_yield = np.stack([c(edges[1:]) for c in curves])
     grid_rates = grid_yield / (overhead + multiplier * positive)
@@ -965,7 +1015,7 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
     score = exact(t)
     if score > best_yield:
         best, best_yield = t.copy(), score
-    smooth_yield = float(smooth(t).sum())
+    smooth_yield = smooth_total(t)
 
     while np.count_nonzero(t) > 1:
         candidate = t.copy()
@@ -974,7 +1024,7 @@ def allocate_ayo(curves, options, budget, overhead, multiplier):
         score = exact(candidate)
         if score > best_yield:
             best, best_yield = candidate.copy(), score
-        new_smooth = float(smooth(candidate).sum())
+        new_smooth = smooth_total(candidate)
         if new_smooth <= smooth_yield + 1e-10:
             break
         t, smooth_yield = candidate, new_smooth
@@ -1149,7 +1199,7 @@ def configure_life_chronological_policy(
         raise ValueError("Objective must be E or P.")
 
     if objective == "P" and policy not in (
-        "lifesimft_greedy", "lookahead", "slsqp"
+        "lifesimft_greedy", "lookahead", "slsqp", "ayo"
     ):
         raise NotImplementedError(
             "P optimization is not yet implemented for this policy."
@@ -1289,7 +1339,21 @@ def configure_life_chronological_policy(
                 n_bins,
             )
 
-            curves.append(fitted["expected_detections"][0])
+            curve_name = (
+                "expected_detections"
+                if objective == "E"
+                else "probability_at_least_one"
+            )
+
+            curves.append(fitted[curve_name][0])
+
+        thresholds = None
+
+        if objective == "P":
+            thresholds = np.stack([
+                np.min(matrix, axis=1, initial=np.inf)
+                for matrix in config["planning_matrices"]
+            ])
 
         allocation = allocate_ayo(
             curves,
@@ -1297,6 +1361,8 @@ def configure_life_chronological_policy(
             budget,
             overhead,
             multiplier,
+            objective=objective,
+            thresholds=thresholds,
         )
 
     if (

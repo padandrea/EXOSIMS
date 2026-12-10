@@ -1174,6 +1174,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
             ("slsqp", 1, "E"),
             ("slsqp", 1, "P"),
             ("ayo", 1, "E"),
+            ("ayo", 1, "P"),
             ("random", 1, "E"),
             ("lifesimft_greedy", 1, "E"),
             ("lifesimft_greedy", 1, "P"),

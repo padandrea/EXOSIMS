@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from EXOSIMS.util.LIFEScheduling import (
+    allocate_ayo,
     allocate_greedy,
     exact_joint_probability,
     mission_reward,
@@ -320,3 +321,177 @@ class TestLIFEJointProbability(unittest.TestCase):
                     smooth_joint_probability(
                         [1], [[1]], width
                     )
+
+
+class TestLIFEAYO(unittest.TestCase):
+
+    @staticmethod
+    def make_inputs(thresholds):
+        """Build aligned single-planet completeness curves."""
+        from scipy.interpolate import PchipInterpolator
+
+        edges = np.linspace(0.0, 3.0, 13)
+
+        curves = []
+        options = []
+
+        for row in thresholds:
+            times = np.sort(row[np.isfinite(row)])
+
+            rewards = np.arange(
+                1, times.size + 1
+            ) / row.size
+
+            cumulative = np.searchsorted(
+                times, edges, side="right"
+            ) / row.size
+
+            curves.append(
+                PchipInterpolator(
+                    edges * 86400.0,
+                    cumulative,
+                    extrapolate=False,
+                )
+            )
+
+            options.append(
+                (times, rewards, rewards / times)
+            )
+
+        return curves, options
+
+    def test_ayo_joint_probability_sacrifice(self):
+        """Sacrifice redundant rather than complementary targets."""
+        thresholds = np.array([
+            [np.inf, np.inf, 1.1, 1.1],
+            [1.1, 1.1, np.inf, np.inf],
+            [1.1, 1.1, np.inf, np.inf],
+        ])
+
+        curves, options = self.make_inputs(thresholds)
+
+        e = allocate_ayo(
+            curves,
+            options,
+            budget=2.7,
+            overhead=0.05,
+            multiplier=1.0,
+        )
+
+        p = allocate_ayo(
+            curves,
+            options,
+            budget=2.7,
+            overhead=0.05,
+            multiplier=1.0,
+            objective="P",
+            thresholds=thresholds,
+        )
+
+        self.assertEqual(
+            np.count_nonzero(e), 2
+        )
+
+        self.assertEqual(
+            np.count_nonzero(p), 2
+        )
+
+        self.assertAlmostEqual(
+            exact_joint_probability(e, thresholds),
+            0.5,
+        )
+
+        self.assertAlmostEqual(
+            exact_joint_probability(p, thresholds),
+            1.0,
+        )
+
+        self.assertGreater(p[0], 0)
+
+        for allocation in (e, p):
+            charged = (
+                np.sum(allocation)
+                + 0.05 * np.count_nonzero(allocation)
+            )
+
+            self.assertLessEqual(
+                charged, 2.7 + 1e-9
+            )
+
+    def test_ayo_probability_empty_population(self):
+        thresholds = np.full((3, 4), np.inf)
+
+        curves, options = self.make_inputs(thresholds)
+
+        allocation = allocate_ayo(
+            curves,
+            options,
+            budget=2.0,
+            overhead=0.1,
+            multiplier=1.0,
+            objective="P",
+            thresholds=thresholds,
+        )
+
+        np.testing.assert_array_equal(
+            allocation, np.zeros(3)
+        )
+
+    def test_ayo_probability_overhead_and_multiplier(self):
+        thresholds = np.array([
+            [1.1, np.inf],
+            [np.inf, 1.1],
+        ])
+
+        curves, options = self.make_inputs(thresholds)
+
+        allocation = allocate_ayo(
+            curves,
+            options,
+            budget=4.2,
+            overhead=0.2,
+            multiplier=1.5,
+            objective="P",
+            thresholds=thresholds,
+        )
+
+        charged = (
+            1.5 * np.sum(allocation)
+            + 0.2 * np.count_nonzero(allocation)
+        )
+
+        self.assertLessEqual(
+            charged, 4.2 + 1e-9
+        )
+
+        self.assertAlmostEqual(
+            exact_joint_probability(
+                allocation, thresholds
+            ),
+            1.0,
+        )
+
+    def test_ayo_probability_invalid_inputs(self):
+        thresholds = np.array([[1.0], [2.0]])
+
+        curves, options = self.make_inputs(thresholds)
+
+        with self.assertRaises(ValueError):
+            allocate_ayo(
+                curves,
+                options,
+                2.0,
+                0.0,
+                1.0,
+                objective="P",
+            )
+
+        with self.assertRaises(ValueError):
+            allocate_ayo(
+                curves,
+                options,
+                2.0,
+                0.0,
+                1.0,
+                objective="invalid",
+            )
