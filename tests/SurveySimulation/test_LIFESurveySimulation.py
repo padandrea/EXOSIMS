@@ -743,6 +743,126 @@ class TestLIFESurveySimulation(unittest.TestCase):
             initial.to_value(u.day),
         )
 
+    def test_life_bilp_joint_probability(self):
+        """Select complementary rather than overlapping targets."""
+        from EXOSIMS.util.LIFEScheduling import (
+            exact_joint_probability,
+        )
+
+        sim = LIFESurveySimulation.__new__(
+            LIFESurveySimulation
+        )
+
+        mode = {
+            "timeMultiplier": 1.0,
+            "syst": {"ohTime": 0.0 * u.day},
+        }
+
+        sim.TargetList = SimpleNamespace(
+            nStars=3,
+            filter_mode=mode,
+            int_tmin=np.ones(3) * u.day,
+        )
+
+        sim.Observatory = SimpleNamespace(
+            settlingTime=0.0 * u.day,
+        )
+
+        sim.OpticalSystem = SimpleNamespace(
+            intCutoff=10.0 * u.day,
+        )
+
+        thresholds = np.array([
+            [1, 1, np.inf, np.inf],
+            [1, 1, np.inf, np.inf],
+            [np.inf, np.inf, 1, 1],
+        ])
+
+        allocation = sim.initialize_life_bilp(
+            2.0 * u.day,
+            mode,
+            objective="P",
+            thresholds=thresholds,
+        ).to_value(u.day)
+
+        self.assertEqual(
+            np.count_nonzero(allocation), 2
+        )
+
+        self.assertEqual(allocation[2], 1.0)
+
+        self.assertEqual(
+            exact_joint_probability(allocation, thresholds),
+            1.0,
+        )
+
+        self.assertLessEqual(allocation.sum(), 2.0)
+
+    def test_optimize_life_joint_probability(self):
+        """Optimize complementary detections with native SLSQP."""
+        from EXOSIMS.util.LIFEScheduling import (
+            exact_joint_probability,
+        )
+
+        sim = LIFESurveySimulation.__new__(
+            LIFESurveySimulation
+        )
+
+        mode = {
+            "timeMultiplier": 1.0,
+            "syst": {"ohTime": 0.0 * u.day},
+        }
+
+        sim.TargetList = SimpleNamespace(
+            nStars=3,
+            filter_mode=mode,
+        )
+
+        sim.Observatory = SimpleNamespace(
+            settlingTime=0.0 * u.day,
+        )
+
+        sim.OpticalSystem = SimpleNamespace(
+            intCutoff=10.0 * u.day,
+        )
+
+        sim.Completeness = Mock()
+
+        thresholds = np.array([
+            [1.0, np.inf],
+            [np.inf, 1.0],
+            [1.0, 1.0],
+        ])
+
+        initial = np.array([0.9, 1.0, 0.0]) * u.day
+
+        sim.initialize_life_bilp = Mock(
+            return_value=initial
+        )
+
+        allocation = sim.optimize_life_expected_yield(
+            2.2 * u.day,
+            mode,
+            n_bins=4,
+            objective="P",
+            thresholds=thresholds,
+        ).to_value(u.day)
+
+        self.assertLessEqual(
+            allocation.sum(), 2.2 + 1e-10
+        )
+
+        self.assertEqual(allocation[2], 0.0)
+
+        self.assertEqual(
+            exact_joint_probability(
+                allocation, thresholds
+            ),
+            1.0,
+        )
+
+        sim.Completeness.configure_continuous_completeness.assert_not_called()
+
     def test_calc_targ_intTime_reference(self):
         """Reuse physical reference times with correct target indexing."""
         survey, mode = self._make_life_scheduler()
@@ -1052,6 +1172,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
             ("lookahead", 2, "P"),
             ("lookahead", 3, "P"),
             ("slsqp", 1, "E"),
+            ("slsqp", 1, "P"),
             ("ayo", 1, "E"),
             ("random", 1, "E"),
             ("lifesimft_greedy", 1, "E"),

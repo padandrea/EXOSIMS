@@ -371,7 +371,9 @@ def allocate_greedy(
 # BILP - Initial allocation
 # ============================================================
 
-def initialize_life_bilp(self, budget, mode):
+def initialize_life_bilp(
+    self, budget, mode, objective="E", thresholds=None
+):
     """Select a fixed-exposure LIFE target subset using BILP.
 
     Args:
@@ -396,8 +398,16 @@ def initialize_life_bilp(self, budget, mode):
     OS = self.OpticalSystem
     Obs = self.Observatory
 
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
     if mode is not TL.filter_mode:
         raise ValueError("BILP requires the LIFE reference observing mode.")
+
+    if objective == "P":
+        _, thresholds = _joint_probability_inputs(
+            np.zeros(TL.nStars), thresholds
+        )
 
     if not isinstance(budget, u.Quantity):
         raise TypeError("budget must be a time Quantity.")
@@ -438,18 +448,26 @@ def initialize_life_bilp(self, budget, mode):
     if sInds.size == 0:
         return allocation * u.day
 
-    statistics = self.Completeness.get_ppop_detection_statistics(
-        times[sInds] * u.day,
-        TL,
-        sInds,
-        mode,
-        continuous=False,
-    )
+    if objective == "E":
+        statistics = self.Completeness.get_ppop_detection_statistics(
+            times[sInds] * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
 
-    rewards = np.asarray(
-        statistics["expected_detections"],
-        dtype=float,
-    )
+        rewards = np.asarray(
+            statistics["expected_detections"],
+            dtype=float,
+        )
+
+    else:
+        coverage = (
+            thresholds[sInds] <= times[sInds, None]
+        )
+
+        rewards = np.mean(coverage, axis=1)
 
     if (
         rewards.shape != sInds.shape
@@ -477,13 +495,57 @@ def initialize_life_bilp(self, budget, mode):
         float(total),
     )
 
-    objective = solver.Objective()
+    solver_objective = solver.Objective()
 
-    for variable, index, reward in zip(variables, sInds, rewards):
+    for variable, index in zip(variables, sInds):
         constraint.SetCoefficient(variable, float(costs[index]))
-        objective.SetCoefficient(variable, float(reward))
 
-    objective.SetMaximization()
+    if objective == "E":
+        for variable, reward in zip(variables, rewards):
+            solver_objective.SetCoefficient(
+                variable, float(reward)
+            )
+
+    else:
+        coverage = (
+            thresholds[sInds] <= times[sInds, None]
+        )
+
+        # Identical coverage patterns can share one variable.
+        patterns, multiplicities = np.unique(
+            coverage.T,
+            axis=0,
+            return_counts=True,
+        )
+
+        n_universes = thresholds.shape[1]
+
+        for j, (pattern, count) in enumerate(
+            zip(patterns, multiplicities)
+        ):
+            if not np.any(pattern):
+                continue
+
+            # Continuous y is sufficient because x is binary
+            # and every y has a positive objective coefficient.
+            y = solver.NumVar(0.0, 1.0, f"coverage{j}")
+
+            constraint_p = solver.Constraint(
+                -solver.infinity(), 0.0
+            )
+
+            constraint_p.SetCoefficient(y, 1.0)
+
+            for i in np.flatnonzero(pattern):
+                constraint_p.SetCoefficient(
+                    variables[i], -1.0
+                )
+
+            solver_objective.SetCoefficient(
+                y, float(count) / n_universes
+            )
+
+    solver_objective.SetMaximization()
     solver.SetTimeLimit(5 * 60 * 1000)
 
     status = solver.Solve()
@@ -571,8 +633,15 @@ def life_expected_yield_objective(self, t, sInds, mode):
     return -float(np.sum(expected)), -derivative
 
 
-def optimize_life_expected_yield(self, budget, mode, n_bins=400):
-    """Optimize LIFE integration times using BILP and SLSQP.
+def optimize_life_expected_yield(
+    self,
+    budget,
+    mode,
+    n_bins=400,
+    objective="E",
+    thresholds=None,
+):
+    """Optimize LIFE E or P using BILP and SLSQP.
 
     Args:
         budget (astropy.units.Quantity):
@@ -593,11 +662,44 @@ def optimize_life_expected_yield(self, budget, mode, n_bins=400):
 
         The final allocation is evaluated using exact population
         statistics. Retain the BILP allocation if SLSQP reduces
-        the exact expected detection count.
+        the exact selected mission objective.
 
         This is a static allocation with a fixed candidate subset.
     """
-    initial = self.initialize_life_bilp(budget, mode)
+    if objective not in ("E", "P"):
+        raise ValueError("Objective must be E or P.")
+
+    if objective == "E":
+        initial = self.initialize_life_bilp(budget, mode)
+
+    else:
+        if not isinstance(n_bins, (int, np.integer)) or n_bins < 2:
+            raise ValueError("Invalid probability smoothing resolution.")
+
+        TL = self.TargetList
+
+        if thresholds is None:
+            thresholds = np.stack([
+                np.min(
+                    self.Completeness.get_ppop_detection_times(
+                        TL, i, mode
+                    ).to_value(u.day),
+                    axis=1,
+                    initial=np.inf,
+                )
+                for i in range(TL.nStars)
+            ])
+
+        _, thresholds = _joint_probability_inputs(
+            np.zeros(TL.nStars), thresholds
+        )
+
+        initial = self.initialize_life_bilp(
+            budget,
+            mode,
+            objective="P",
+            thresholds=thresholds,
+        )
 
     sInds = np.flatnonzero(initial.to_value(u.day) > 0)
 
@@ -643,16 +745,34 @@ def optimize_life_expected_yield(self, budget, mode, n_bins=400):
         None,
     )
 
+    if objective == "E":
+        objective_function = self.life_expected_yield_objective
+        objective_args = (sInds, mode)
+
+    else:
+        selected_thresholds = thresholds[sInds]
+        width = upper / n_bins
+
+        def objective_function(t):
+            probability, gradient, _ = smooth_joint_probability(
+                t, selected_thresholds, width
+            )
+
+            return -probability, -gradient
+
+        objective_args = ()
+
     try:
-        self.Completeness.configure_continuous_completeness(
-            max_time=upper * u.day,
-            n_bins=n_bins,
-        )
+        if objective == "E":
+            self.Completeness.configure_continuous_completeness(
+                max_time=upper * u.day,
+                n_bins=n_bins,
+            )
 
         result = minimize(
-            self.life_expected_yield_objective,
+            objective_function,
             np.minimum(t0, upper),
-            args=(sInds, mode),
+            args=objective_args,
             jac=True,
             method="SLSQP",
             bounds=bounds,
@@ -664,15 +784,16 @@ def optimize_life_expected_yield(self, budget, mode, n_bins=400):
         )
 
     finally:
-        if previous_config is None:
-            self.Completeness.configure_continuous_completeness()
-        else:
-            seconds, previous_bins = previous_config
+        if objective == "E":
+            if previous_config is None:
+                self.Completeness.configure_continuous_completeness()
+            else:
+                seconds, previous_bins = previous_config
 
-            self.Completeness.configure_continuous_completeness(
-                max_time=seconds * u.s,
-                n_bins=previous_bins,
-            )
+                self.Completeness.configure_continuous_completeness(
+                    max_time=seconds * u.s,
+                    n_bins=previous_bins,
+                )
 
     if not result.success:
         raise RuntimeError(f"LIFE SLSQP optimization failed: {result.message}")
@@ -696,25 +817,39 @@ def optimize_life_expected_yield(self, budget, mode, n_bins=400):
     if used_time > science_budget:
         optimized *= science_budget / used_time
 
-    initial_statistics = self.Completeness.get_ppop_detection_statistics(
-        t0 * u.day,
-        TL,
-        sInds,
-        mode,
-        continuous=False,
-    )
+    if objective == "E":
+        initial_statistics = self.Completeness.get_ppop_detection_statistics(
+            t0 * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
 
-    optimized_statistics = self.Completeness.get_ppop_detection_statistics(
-        optimized * u.day,
-        TL,
-        sInds,
-        mode,
-        continuous=False,
-    )
+        optimized_statistics = self.Completeness.get_ppop_detection_statistics(
+            optimized * u.day,
+            TL,
+            sInds,
+            mode,
+            continuous=False,
+        )
 
-    initial_yield = np.sum(initial_statistics["expected_detections"])
+        initial_yield = np.sum(
+            initial_statistics["expected_detections"]
+        )
 
-    optimized_yield = np.sum(optimized_statistics["expected_detections"])
+        optimized_yield = np.sum(
+            optimized_statistics["expected_detections"]
+        )
+
+    else:
+        initial_yield = exact_joint_probability(
+            t0, selected_thresholds
+        )
+
+        optimized_yield = exact_joint_probability(
+            optimized, selected_thresholds
+        )
 
     if optimized_yield < initial_yield:
         return initial
@@ -1014,7 +1149,7 @@ def configure_life_chronological_policy(
         raise ValueError("Objective must be E or P.")
 
     if objective == "P" and policy not in (
-        "lifesimft_greedy", "lookahead"
+        "lifesimft_greedy", "lookahead", "slsqp"
     ):
         raise NotImplementedError(
             "P optimization is not yet implemented for this policy."
@@ -1112,11 +1247,26 @@ def configure_life_chronological_policy(
         )
 
     elif policy == "slsqp":
-        allocation = self.optimize_life_expected_yield(
-            budget * u.day,
-            mode,
-            n_bins=n_bins,
-        ).to_value(u.day)
+        if objective == "E":
+            allocation = self.optimize_life_expected_yield(
+                budget * u.day,
+                mode,
+                n_bins=n_bins,
+            ).to_value(u.day)
+
+        else:
+            thresholds = np.stack([
+                np.min(matrix, axis=1, initial=np.inf)
+                for matrix in config["planning_matrices"]
+            ])
+
+            allocation = self.optimize_life_expected_yield(
+                budget * u.day,
+                mode,
+                n_bins=n_bins,
+                objective="P",
+                thresholds=thresholds,
+            ).to_value(u.day)
 
     else:
         upper = min(

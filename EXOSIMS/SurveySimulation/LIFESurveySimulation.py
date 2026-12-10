@@ -621,7 +621,9 @@ class LIFESurveySimulation(SurveySimulation):
 
         return True
 
-    def initialize_life_bilp(self, budget, mode):
+    def initialize_life_bilp(
+        self, budget, mode, objective="E", thresholds=None
+    ):
         """Select a fixed-exposure LIFE target subset using BILP.
 
         Args:
@@ -643,7 +645,11 @@ class LIFESurveySimulation(SurveySimulation):
             This is a static allocation, not a chronological schedule.
         """
         return scheduling.initialize_life_bilp(
-            self, budget, mode,
+            self,
+            budget,
+            mode,
+            objective=objective,
+            thresholds=thresholds,
         )
 
     def life_expected_yield_objective(self, t, sInds, mode):
@@ -674,8 +680,15 @@ class LIFESurveySimulation(SurveySimulation):
             self, t, sInds, mode,
         )
 
-    def optimize_life_expected_yield(self, budget, mode, n_bins=400):
-        """Optimize LIFE integration times using BILP and SLSQP.
+    def optimize_life_expected_yield(
+        self,
+        budget,
+        mode,
+        n_bins=400,
+        objective="E",
+        thresholds=None,
+    ):
+        """Optimize LIFE E or P using BILP and SLSQP.
 
         Args:
             budget (astropy.units.Quantity):
@@ -696,12 +709,17 @@ class LIFESurveySimulation(SurveySimulation):
 
             The final allocation is evaluated using exact population
             statistics. Retain the BILP allocation if SLSQP reduces
-            the exact expected detection count.
+            the exact selected mission objective.
 
             This is a static allocation with a fixed candidate subset.
         """
         return scheduling.optimize_life_expected_yield(
-            self, budget, mode, n_bins=n_bins,
+            self,
+            budget,
+            mode,
+            n_bins=n_bins,
+            objective=objective,
+            thresholds=thresholds,
         )
 
     def configure_life_chronological_policy(
