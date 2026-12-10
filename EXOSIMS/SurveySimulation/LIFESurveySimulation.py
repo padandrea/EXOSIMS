@@ -622,7 +622,7 @@ class LIFESurveySimulation(SurveySimulation):
         return True
 
     def initialize_life_bilp(
-        self, budget, mode, objective="E", thresholds=None
+        self, budget, mode, objective="E", thresholds=None, reference_times=None
     ):
         """Select a fixed-exposure LIFE target subset using BILP.
 
@@ -649,6 +649,15 @@ class LIFESurveySimulation(SurveySimulation):
             budget,
             mode,
             objective=objective,
+            thresholds=thresholds,
+            reference_times=reference_times,
+        )
+
+    def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
+                              thresholds=None):
+        """Choose the better of upstream-style fixed-time and fixed-epsilon seeds."""
+        return scheduling.initialize_life_slsqp(
+            self, budget, mode, n_bins=n_bins, objective=objective,
             thresholds=thresholds,
         )
 
@@ -703,7 +712,7 @@ class LIFESurveySimulation(SurveySimulation):
                 Optimized science integration times in days for all targets.
 
         Notes:
-            Uses the BILP allocation as the initial SLSQP solution.
+            Uses the better of fixed-time and fixed-epsilon BILP seeds.
             Observation overhead is reserved for the selected subset
             throughout optimization.
 

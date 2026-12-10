@@ -3,7 +3,7 @@
 import astropy.units as u
 import numpy as np
 from ortools.linear_solver import pywraplp
-from scipy.optimize import minimize
+from scipy.optimize import minimize, minimize_scalar
 
 
 # ============================================================
@@ -372,7 +372,7 @@ def allocate_greedy(
 # ============================================================
 
 def initialize_life_bilp(
-    self, budget, mode, objective="E", thresholds=None
+    self, budget, mode, objective="E", thresholds=None, reference_times=None
 ):
     """Select a fixed-exposure LIFE target subset using BILP.
 
@@ -427,7 +427,8 @@ def initialize_life_bilp(
     if not np.isfinite(multiplier) or multiplier < 1:
         raise ValueError("timeMultiplier must be finite and at least one.")
 
-    times = np.asarray(TL.int_tmin.to_value(u.day), dtype=float)
+    reference = TL.int_tmin if reference_times is None else reference_times
+    times = np.asarray(reference.to_value(u.day), dtype=float)
 
     if times.shape != (TL.nStars,):
         raise ValueError("Reference integration times must match the target list.")
@@ -633,6 +634,132 @@ def life_expected_yield_objective(self, t, sInds, mode):
     return -float(np.sum(expected)), -derivative
 
 
+def life_fixed_epsilon_times(curves, epsilon):
+    """Numerically invert a common reward gradient for LIFE PCHIP curves.
+
+    Curves have seconds as the independent variable. Epsilon is reward/day.
+    Where the inverse is multivalued, select the maximum of C(t)-epsilon*t
+    among stationary points and knots; an interior maximum has C'(t)=epsilon.
+    Ties choose the shortest time. This is the LIFE-specific replacement for
+    the coronagraph analytic inversion, not an additional optimizer stage.
+    """
+    if not np.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("Epsilon must be finite and nonnegative.")
+    times = []
+    for curve in curves:
+        roots = curve.derivative().solve(y=epsilon / 86400.0, extrapolate=False)
+        roots = roots[np.isfinite(roots)]
+        candidates = np.unique(np.concatenate((curve.x, roots)))
+        candidates = candidates[(candidates >= 0) & (candidates <= curve.x[-1])]
+        values = curve(candidates) - epsilon * (candidates / 86400.0)
+        # Prefer the shorter exposure on numerically equal plateaus.
+        best = np.flatnonzero(values >= np.max(values) - 1e-12)[0]
+        times.append(candidates[best] / 86400.0)
+    return np.asarray(times, dtype=float)
+
+
+def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
+                          thresholds=None):
+    """Select the better of fixed-time and fixed-epsilon BILP seeds.
+
+    Follows upstream SLSQPScheduler's two-stage initialization. The epsilon
+    inversion and its bounds are determined from LIFE population curves rather
+    than the coronagraph count-rate formula. For P the inversion uses marginal
+    target probability curves; BILP and seed ranking use exact joint coverage.
+    The bounded search is heuristic for empirical, possibly non-unimodal data.
+    """
+    if not isinstance(n_bins, (int, np.integer)) or n_bins < 2:
+        raise ValueError("Invalid LIFE completeness resolution.")
+    fixed = self.initialize_life_bilp(
+        budget, mode, objective=objective, thresholds=thresholds
+    )
+    TL = self.TargetList
+    comp = self.Completeness
+    total = float(budget.to_value(u.day))
+    overhead = float((self.Observatory.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
+    multiplier = float(mode["timeMultiplier"])
+    upper = min((total - overhead) / multiplier,
+                float(self.OpticalSystem.intCutoff.to_value(u.day)) / multiplier)
+    if upper <= 0 or TL.nStars == 0:
+        self._life_slsqp_initialization = {
+            "fixed_time_reward": 0.0, "selected_reward": 0.0,
+            "selected_seed": "fixed_time", "epsilon_per_day": None,
+            "epsilon_max_per_day": 0.0, "epsilon_search_success": None,
+            "epsilon_trials": [],
+        }
+        return fixed
+    matrices = [comp.get_ppop_detection_times(TL, i, mode)
+                for i in range(TL.nStars)]
+    if objective == "P" and thresholds is None:
+        raise ValueError("Joint probability requires aligned thresholds.")
+    name = "expected_detections" if objective == "E" else "probability_at_least_one"
+    curves = [comp._fit_detection_curves(m, upper * 86400.0, n_bins)[name][0]
+              for m in matrices]
+
+    def exact(allocation):
+        days = allocation.to_value(u.day)
+        if objective == "P":
+            return exact_joint_probability(days, thresholds)
+        return float(np.sum(comp.get_ppop_detection_statistics(
+            allocation, TL, np.arange(TL.nStars), mode, continuous=False
+        )["expected_detections"]))
+
+    fixed_score = exact(fixed)
+    best, best_score = fixed.copy(), fixed_score
+    records = []
+    best_epsilon = None
+    cache = {}
+
+    def evaluate(epsilon):
+        nonlocal best, best_score, best_epsilon
+        epsilon = float(epsilon)
+        if epsilon not in cache:
+            times = life_fixed_epsilon_times(curves, epsilon)
+            allocation = self.initialize_life_bilp(
+                budget, mode, objective=objective, thresholds=thresholds,
+                reference_times=times * u.day,
+            )
+            score = exact(allocation)
+            cache[epsilon] = score
+            records.append({"epsilon_per_day": epsilon, "reward": score,
+                            "targets": int(np.count_nonzero(allocation.value))})
+            if score > best_score:
+                best, best_score, best_epsilon = allocation.copy(), score, epsilon
+        return -cache[epsilon]
+
+    # Upstream uses [0,7], empirically chosen for its coronagraph. For LIFE,
+    # use a data-derived upper bound reachable by at least two productive stars
+    # when possible. Include derivative extrema as well as interval endpoints.
+    peaks = []
+    for curve in curves:
+        derivative = curve.derivative()
+        roots = derivative.derivative().roots(extrapolate=False)
+        points = np.unique(np.concatenate((curve.x, roots[np.isfinite(roots)])))
+        points = points[(points >= 0) & (points <= curve.x[-1])]
+        peaks.append(max(0.0, float(np.max(derivative(points))) * 86400.0))
+    positive = sorted(p for p in peaks if p > 0)
+    epsilon_max = positive[-2] if len(positive) >= 2 else (positive[-1] if positive else 0.0)
+    result = None
+    if epsilon_max > 0:
+        evaluate(0.0)
+        evaluate(epsilon_max)
+        result = minimize_scalar(evaluate, method="bounded", bounds=(0.0, epsilon_max),
+                                 options={"xatol": 1e-3, "maxiter": 60})
+        evaluate(result.x)
+        if not result.success:
+            raise RuntimeError(f"LIFE fixed-epsilon search failed: {result.message}")
+    self._life_slsqp_initialization = {
+        "fixed_time_reward": fixed_score,
+        "selected_reward": best_score,
+        "selected_seed": "fixed_epsilon" if best_epsilon is not None else "fixed_time",
+        "epsilon_per_day": best_epsilon,
+        "epsilon_max_per_day": epsilon_max,
+        "epsilon_search_success": None if result is None else bool(result.success),
+        "epsilon_trials": records,
+    }
+    return best
+
+
 def optimize_life_expected_yield(
     self,
     budget,
@@ -656,7 +783,7 @@ def optimize_life_expected_yield(
             Optimized science integration times in days for all targets.
 
     Notes:
-        Uses the BILP allocation as the initial SLSQP solution.
+        Uses the better of fixed-time and fixed-epsilon BILP seeds.
         Observation overhead is reserved for the selected subset
         throughout optimization.
 
@@ -670,7 +797,7 @@ def optimize_life_expected_yield(
         raise ValueError("Objective must be E or P.")
 
     if objective == "E":
-        initial = self.initialize_life_bilp(budget, mode)
+        initial = self.initialize_life_slsqp(budget, mode, n_bins=n_bins)
 
     else:
         if not isinstance(n_bins, (int, np.integer)) or n_bins < 2:
@@ -694,9 +821,10 @@ def optimize_life_expected_yield(
             np.zeros(TL.nStars), thresholds
         )
 
-        initial = self.initialize_life_bilp(
+        initial = self.initialize_life_slsqp(
             budget,
             mode,
+            n_bins=n_bins,
             objective="P",
             thresholds=thresholds,
         )

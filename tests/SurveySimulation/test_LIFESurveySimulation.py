@@ -659,7 +659,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
         initial = np.array([1.0, 1.0, 0.0]) * u.day
 
-        sim.initialize_life_bilp = Mock(
+        sim.initialize_life_slsqp = Mock(
             return_value=initial,
         )
 
@@ -836,7 +836,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
         initial = np.array([0.9, 1.0, 0.0]) * u.day
 
-        sim.initialize_life_bilp = Mock(
+        sim.initialize_life_slsqp = Mock(
             return_value=initial
         )
 
@@ -3345,9 +3345,10 @@ class TestLIFESurveySimulationIntegration(unittest.TestCase):
             exact_yield(optimized),
         )
 
-        # No new targets may enter the fixed candidate subset.
+        # No new targets may enter the selected two-stage seed subset.
+        selected_seed = survey.initialize_life_slsqp(budget, mode)
         np.testing.assert_array_equal(
-            optimized[initial.value == 0].value,
+            optimized[selected_seed.value == 0].value,
             0.0,
         )
 
