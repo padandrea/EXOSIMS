@@ -551,6 +551,10 @@ def initialize_life_bilp(
     solver_objective.SetMaximization()
     deadline = getattr(self, "_life_bilp_deadline", None)
     limit_ms = 5 * 60 * 1000
+    # Joint coverage can be much harder than additive yield. Reserve time
+    # for multiple epsilon trials; leave E and fixed-time BILP unchanged.
+    if objective == "P" and reference_times is not None:
+        limit_ms = min(limit_ms, 15_000)
     if deadline is not None:
         remaining = deadline - perf_counter()
         if remaining <= 0:
@@ -743,6 +747,7 @@ def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
             initialization_wall_seconds=perf_counter() - started,
             initialization_cpu_seconds=process_time() - cpu_started,
             initialization_limit_seconds=300.0,
+            fixed_epsilon_p_solve_limit_seconds=15.0 if objective == "P" else None,
             bilp_calls=list(self._life_bilp_diagnostics),
             bilp_solve_seconds=sum(r["solve_seconds"] for r in self._life_bilp_diagnostics),
             bilp_solve_cpu_seconds=sum(r["solve_cpu_seconds"] for r in self._life_bilp_diagnostics),
@@ -849,11 +854,17 @@ def _initialize_life_slsqp_bounded(self, budget, mode, n_bins=400, objective="E"
         if objective == "P" and best_score == 1.0:
             raise _LIFEPSeedSaturated
         if epsilon_max > 0:
-            evaluate(0.0)
-            evaluate(epsilon_max)
+            if objective == "E":
+                evaluate(0.0)
+                evaluate(epsilon_max)
+            # Start P with an interior trial rather than the expensive
+            # longest-exposure endpoint. The exact best seed is retained.
             result = minimize_scalar(evaluate, method="bounded", bounds=(0.0, epsilon_max),
                                      options={"xatol": 1e-3, "maxiter": 60})
             evaluate(result.x)
+            if objective == "P":
+                evaluate(epsilon_max)
+                evaluate(0.0)
             termination = "scalar_converged" if result.success else "scalar_iteration_limit"
     except _LIFEPSeedSaturated:
         termination = "probability_saturated"
