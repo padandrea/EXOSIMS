@@ -470,6 +470,52 @@ class TestLIFEAYO(unittest.TestCase):
 
                 self.assertLessEqual(charged, 2.4)
 
+    def test_ayo_gradient_plateau(self):
+        """Do not terminate before reachable detection thresholds."""
+        thresholds = np.array([[0.25, 2.0]])
+
+        curves, options = self.make_inputs(thresholds)
+
+        for objective in ("E", "P"):
+            for budget, expected_probability in (
+                (3.4, 1.0),
+                (1.4, 0.5),
+            ):
+                with self.subTest(
+                    objective=objective,
+                    budget=budget,
+                ):
+                    allocation = allocate_ayo(
+                        curves,
+                        options,
+                        budget=budget,
+                        overhead=0.1,
+                        multiplier=1.5,
+                        objective=objective,
+                        thresholds=(
+                            thresholds
+                            if objective == "P"
+                            else None
+                        ),
+                    )
+
+                    self.assertAlmostEqual(
+                        exact_joint_probability(
+                            allocation, thresholds
+                        ),
+                        expected_probability,
+                    )
+
+                    charged = (
+                        1.5 * allocation.sum()
+                        + 0.1
+                        * np.count_nonzero(allocation)
+                    )
+
+                    self.assertLessEqual(
+                        charged, budget + 1e-9
+                    )
+
     def test_ayo_probability_empty_population(self):
         thresholds = np.full((3, 4), np.inf)
 

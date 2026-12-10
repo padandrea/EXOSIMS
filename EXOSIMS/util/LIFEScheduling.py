@@ -1396,6 +1396,56 @@ def allocate_ayo(
 
         return True
 
+    def extend_probability(t, active, remaining):
+        """Cross a gradient plateau using exact probability gain."""
+        covered = np.any(
+            thresholds <= t[:, None],
+            axis=0,
+        )
+
+        best_key = None
+        best_target = None
+        best_time = None
+
+        for i in np.flatnonzero(active):
+            reachable = min(upper, t[i] + remaining)
+
+            uncovered = thresholds[i, ~covered]
+
+            feasible = uncovered[
+                (uncovered > t[i])
+                & (uncovered <= reachable)
+            ]
+
+            times, counts = np.unique(
+                feasible,
+                return_counts=True,
+            )
+
+            gains = np.cumsum(counts) / covered.size
+
+            for exposure, gain in zip(times, gains):
+                delta_time = exposure - t[i]
+
+                key = (
+                    gain / (multiplier * delta_time),
+                    gain,
+                    -delta_time,
+                    -i,
+                )
+
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_target = i
+                    best_time = exposure
+
+        if best_target is None:
+            return False
+
+        t[best_target] = best_time
+
+        return True
+
     def redistribute(t):
         # Once sacrificed, a target cannot re-enter this AYO allocation.
         active = t > 0
@@ -1443,7 +1493,20 @@ def allocate_ayo(
             gradient[~feasible] = -np.inf
             i = int(np.argmax(gradient))
             if gradient[i] <= 0:
+                if objective == "P":
+                    extended = extend_probability(
+                        t, active, remaining
+                    )
+                else:
+                    extended = extend_expected_yield(
+                        t, active, remaining
+                    )
+
+                if extended:
+                    continue
+
                 break
+
             t[i] += increments[i]
         return t
 
