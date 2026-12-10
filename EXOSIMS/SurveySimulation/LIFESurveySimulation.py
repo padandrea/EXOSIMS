@@ -491,12 +491,36 @@ class LIFESurveySimulation(SurveySimulation):
 
             visited = frozenset(np.flatnonzero(self.starVisits > 0))
 
+            config = self._life_lookahead_config
+
+            if (
+                config.get("policy") == "slsqp"
+                and not config.get("slsqp_static_opt_times", True)
+                and "recovery_options" in config
+            ):
+                epoch, actions, _ = (
+                    scheduling.slsqp_recovery_actions(
+                        self,
+                        now,
+                        visited,
+                        commit=False,
+                    )
+                )
+
+                if not actions or epoch <= now:
+                    return False
+
+                return TK.allocate_time(
+                    (epoch - now) * u.day,
+                    addExoplanetObsTime=(
+                        self.defaultAddExoplanetObsTime
+                    ),
+                )
+
             epoch, actions = self._life_future_actions(
                 now,
                 visited,
             )
-
-            config = self._life_lookahead_config
 
             policy = config.get("policy")
 
@@ -1243,13 +1267,10 @@ class LIFESurveySimulation(SurveySimulation):
                 config["coverage_thresholds"][sInd] <= exposure
             )
 
-        if "recovery_options" in config:
-            planned_times = config["options"][sInd][0]
-
-            if not np.any(planned_times == exposure):
-                config["recovery_visits"].append(
-                    (int(sInd), float(exposure))
-                )
+        if config.get("recovery_active", False):
+            config["recovery_visits"].append(
+                (int(sInd), float(exposure))
+            )
 
         self.starVisits[sInd] += 1
 

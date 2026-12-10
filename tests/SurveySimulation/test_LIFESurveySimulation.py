@@ -1581,6 +1581,152 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
                     previous_end = end
 
+    def test_life_slsqp_chronological_recovery(self):
+        """Recover additional targets while preserving objective priority."""
+        from EXOSIMS.util.LIFEScheduling import (
+            slsqp_recovery_actions,
+        )
+
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 5.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([5.0]) * u.day
+
+        grid = np.arange(0.0, 5.25, 0.25)
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        visible = np.ones((4, grid.size), dtype=bool)
+        visible[2, grid < 2.0] = False
+
+        survey.koMaps["nuller"] = visible
+
+        matrices = [
+            np.array([[1.0], [np.inf]]) * u.day,
+            np.array([[0.5], [np.inf]]) * u.day,
+            np.array([[np.inf], [1.0]]) * u.day,
+            np.array([[0.25], [np.inf]]) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        initial = np.array([1.0, 0.5, 0.0, 0.0]) * u.day
+
+        survey.optimize_life_expected_yield = Mock(
+            return_value=initial
+        )
+
+        with patch(
+            "EXOSIMS.util.LIFEScheduling.refine_probability_allocation",
+            return_value=initial,
+        ):
+            survey.configure_life_chronological_policy(
+                policy="slsqp",
+                objective="P",
+                recover_unused_time=True,
+            )
+
+        config = survey._life_lookahead_config
+
+        survey.starVisits[0] = 1
+        config["covered"][:] = [True, False]
+        config["recovery_covered"][:] = [True, False]
+
+        tk.currentTimeNorm = 1.0 * u.day
+        tk.currentTimeAbs = tk.missionStart + 1.0 * u.day
+
+        def mock_refine(
+            sim, budget, mode, initial, **kwargs
+        ):
+            return initial.copy()
+
+        with patch(
+            "EXOSIMS.util.LIFEScheduling.refine_life_slsqp",
+            side_effect=mock_refine,
+        ):
+            # Wait for an excluded target that improves probability.
+            self.assertIsNone(
+                survey._life_lookahead_search(
+                    1.0, frozenset({0})
+                )
+            )
+
+            epoch, actions, recovered = slsqp_recovery_actions(
+                survey, 1.0, frozenset({0})
+            )
+
+            self.assertTrue(recovered)
+            self.assertGreater(epoch, 2.0)
+            self.assertEqual(actions[0][0], 2)
+
+            self.assertEqual(config["recovery_visits"], [])
+
+            # Verify that mission advancement uses the recovery epoch.
+            tk.allocate_time = Mock(return_value=True)
+            survey.defaultAddExoplanetObsTime = False
+
+            self.assertTrue(survey.advance_life_mission(mode))
+
+            wait_time = tk.allocate_time.call_args.args[0]
+
+            self.assertAlmostEqual(
+                wait_time.to_value(u.day),
+                epoch - 1.0,
+            )
+
+            tk.currentTimeNorm = epoch * u.day
+            tk.currentTimeAbs = tk.missionStart + epoch * u.day
+
+            _, sInd, exposure, _ = survey.next_target(
+                None, mode
+            )
+
+            self.assertEqual(sInd, 2)
+            self.assertTrue(np.all(config["covered"]))
+            self.assertTrue(np.all(config["recovery_covered"]))
+            self.assertEqual(len(config["recovery_visits"]), 1)
+
+            # Once saturated, retain primary SLSQP-E.
+            tk.currentTimeNorm = 3.5 * u.day
+            tk.currentTimeAbs = tk.missionStart + 3.5 * u.day
+
+            _, sInd, exposure, _ = survey.next_target(
+                2, mode
+            )
+
+            self.assertEqual(sInd, 1)
+            self.assertEqual(len(config["recovery_visits"]), 1)
+
+            # Recover another excluded target after exhaustion.
+            tk.currentTimeNorm = 4.25 * u.day
+            tk.currentTimeAbs = tk.missionStart + 4.25 * u.day
+
+            _, sInd, exposure, _ = survey.next_target(
+                1, mode
+            )
+
+            self.assertEqual(sInd, 3)
+            self.assertEqual(len(config["recovery_visits"]), 2)
+
+            self.assertIsNone(
+                survey._life_lookahead_search(
+                    4.75, frozenset({0, 1, 2, 3})
+                )
+            )
+
+        np.testing.assert_array_equal(
+            config["planned_allocation"],
+            [1.0, 0.5, 0.0, 0.0],
+        )
+
     def test_life_chronological_recovery(self):
         """Recover productive unvisited targets after allocation failure."""
         from EXOSIMS.util.LIFEScheduling import (

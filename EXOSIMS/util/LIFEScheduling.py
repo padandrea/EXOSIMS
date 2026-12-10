@@ -1677,7 +1677,13 @@ def configure_life_chronological_policy(
         raise ValueError("Recovery configuration must be boolean.")
 
     if recover_unused_time:
-        if policy not in ("ayo", "lifesimft_greedy"):
+        if not (
+            policy in ("ayo", "lifesimft_greedy")
+            or (
+                policy == "slsqp"
+                and not slsqp_static_opt_times
+            )
+        ):
             raise ValueError(
                 "Recovery is not supported for this policy."
             )
@@ -2046,7 +2052,13 @@ def slsqp_dynamic_actions(
         if reward > 0:
             actions.append((int(i), exposure, overhead + multiplier * exposure, reward))
 
-    if commit and (actions or config["objective"] == "E"):
+    if commit and (
+        actions
+        or (
+            config["objective"] == "E"
+            and "recovery_options" not in config
+        )
+    ):
         warm[indices] = refined[indices]
 
     return actions
@@ -2150,7 +2162,9 @@ def slsqp_future_actions(
     return None, []
 
 
-def recovery_future_actions(self, now, visited):
+def recovery_future_actions(
+    self, now, visited, *, objective=None
+):
     """Find productive observations outside the initial allocation."""
     config = self._life_lookahead_config
 
@@ -2177,7 +2191,11 @@ def recovery_future_actions(self, now, visited):
 
     covered = config.get("recovery_covered")
 
-    if covered is not None and not np.all(covered):
+    if (
+        objective != "E"
+        and covered is not None
+        and not np.all(covered)
+    ):
         for epoch in epochs:
             actions = self._life_lookahead_actions(
                 float(epoch),
@@ -2188,6 +2206,9 @@ def recovery_future_actions(self, now, visited):
 
             if actions:
                 return float(epoch), actions
+
+    if objective == "P":
+        return None, []
 
     for epoch in epochs:
         actions = self._life_lookahead_actions(
@@ -2203,12 +2224,89 @@ def recovery_future_actions(self, now, visited):
     return None, []
 
 
+def slsqp_recovery_actions(
+    self, now, visited, *, commit=False
+):
+    """Search primary and recovery actions in objective order."""
+    config = self._life_lookahead_config
+
+    def primary(expected_yield):
+        actions = slsqp_dynamic_actions(
+            self,
+            now,
+            visited,
+            commit=commit,
+            expected_yield=expected_yield,
+        )
+
+        if actions:
+            return now, actions
+
+        return slsqp_future_actions(
+            self,
+            now,
+            visited,
+            expected_yield=expected_yield,
+        )
+
+    if config["objective"] == "P":
+        epoch, actions = primary(False)
+
+        if actions:
+            return epoch, actions, False
+
+        epoch, actions = recovery_future_actions(
+            self,
+            now,
+            visited,
+            objective="P",
+        )
+
+        if actions:
+            return epoch, actions, True
+
+    epoch, actions = primary(True)
+
+    if actions:
+        return epoch, actions, False
+
+    epoch, actions = recovery_future_actions(
+        self,
+        now,
+        visited,
+        objective="E",
+    )
+
+    return epoch, actions, bool(actions)
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
+    config["recovery_active"] = False
 
     if (config.get("policy") == "slsqp"
             and not config.get("slsqp_static_opt_times", True)):
+
+        if "recovery_options" in config:
+            epoch, actions, recovered = slsqp_recovery_actions(
+                self,
+                now,
+                visited,
+                commit=True,
+            )
+
+            if not actions or epoch > now + 1e-9:
+                return None
+
+            config["recovery_active"] = recovered
+
+            if recovered:
+                return actions[0]
+
+            return select_slsqp_target(
+                actions, config, visited
+            )
         actions = slsqp_dynamic_actions(
             self, now, visited, commit=True
         )
@@ -2271,6 +2369,7 @@ def _life_lookahead_search(self, now, visited):
                 )
 
                 if recovery_actions and epoch <= now + 1e-9:
+                    config["recovery_active"] = True
                     return recovery_actions[0]
 
         return None
