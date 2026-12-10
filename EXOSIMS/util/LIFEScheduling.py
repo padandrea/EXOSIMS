@@ -1629,6 +1629,7 @@ def configure_life_chronological_policy(
     n_bins=400,
     objective="E",
     slsqp_static_opt_times=False,
+    recover_unused_time=False,
 ):
     """Configure a chronological LIFE scheduling policy.
 
@@ -1671,6 +1672,29 @@ def configure_life_chronological_policy(
     config = self._life_lookahead_config
     config["policy"] = policy
     config["objective"] = objective
+
+    if not isinstance(recover_unused_time, (bool, np.bool_)):
+        raise ValueError("Recovery configuration must be boolean.")
+
+    if recover_unused_time:
+        if policy not in ("ayo", "lifesimft_greedy"):
+            raise ValueError(
+                "Recovery is not supported for this policy."
+            )
+
+        config["recovery_options"] = config["options"].copy()
+        config["recovery_visits"] = []
+
+        if objective == "P":
+            thresholds = np.stack([
+                np.min(matrix, axis=1, initial=np.inf)
+                for matrix in config["planning_matrices"]
+            ])
+
+            config["coverage_thresholds"] = thresholds
+            config["recovery_covered"] = np.zeros(
+                thresholds.shape[1], dtype=bool
+            )
 
     TL = self.TargetList
     comp = self.Completeness
@@ -2126,6 +2150,59 @@ def slsqp_future_actions(
     return None, []
 
 
+def recovery_future_actions(self, now, visited):
+    """Find productive observations outside the initial allocation."""
+    config = self._life_lookahead_config
+
+    options = config.get("recovery_options")
+
+    if options is None:
+        return None, []
+
+    if not any(
+        i not in visited and option[0].size > 0
+        for i, option in enumerate(options)
+    ):
+        return None, []
+
+    grid = config["grid"]
+
+    epochs = np.concatenate((
+        [now],
+        grid[
+            (grid > now + 1e-9)
+            & (grid < config["end"])
+        ],
+    ))
+
+    covered = config.get("recovery_covered")
+
+    if covered is not None and not np.all(covered):
+        for epoch in epochs:
+            actions = self._life_lookahead_actions(
+                float(epoch),
+                visited,
+                covered=covered,
+                options=options,
+            )
+
+            if actions:
+                return float(epoch), actions
+
+    for epoch in epochs:
+        actions = self._life_lookahead_actions(
+            float(epoch),
+            visited,
+            expected_yield=True,
+            options=options,
+        )
+
+        if actions:
+            return float(epoch), actions
+
+    return None, []
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
@@ -2182,6 +2259,19 @@ def _life_lookahead_search(self, now, visited):
                     visited,
                     expected_yield=True,
                 ) else None
+
+        if "recovery_options" in config:
+            _, planned_actions = self._life_future_actions(
+                now, visited
+            )
+
+            if not planned_actions:
+                epoch, recovery_actions = recovery_future_actions(
+                    self, now, visited
+                )
+
+                if recovery_actions and epoch <= now + 1e-9:
+                    return recovery_actions[0]
 
         return None
 

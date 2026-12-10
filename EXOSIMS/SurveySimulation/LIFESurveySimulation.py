@@ -524,6 +524,11 @@ class LIFESurveySimulation(SurveySimulation):
                     expected_yield=True,
                 )
 
+            if not actions and "recovery_options" in config:
+                epoch, actions = scheduling.recovery_future_actions(
+                    self, now, visited
+                )
+
             if not actions or epoch <= now:
                 return False
 
@@ -767,6 +772,7 @@ class LIFESurveySimulation(SurveySimulation):
         n_bins=400,
         objective="E",
         slsqp_static_opt_times=False,
+        recover_unused_time=False,
     ):
         """Configure a chronological LIFE scheduling policy.
 
@@ -785,6 +791,7 @@ class LIFESurveySimulation(SurveySimulation):
             n_bins=n_bins,
             objective=objective,
             slsqp_static_opt_times=slsqp_static_opt_times,
+            recover_unused_time=recover_unused_time,
         )
 
     def configure_life_lookahead(self, depth=1, beam_width=8):
@@ -972,7 +979,13 @@ class LIFESurveySimulation(SurveySimulation):
         }
 
     def _life_lookahead_actions(
-        self, now, visited, covered=None, *, expected_yield=False
+        self,
+        now,
+        visited,
+        covered=None,
+        *,
+        expected_yield=False,
+        options=None,
     ):
         """Return feasible target and exposure choices at a future epoch."""
         config = self._life_lookahead_config
@@ -1001,7 +1014,10 @@ class LIFESurveySimulation(SurveySimulation):
 
         actions = []
 
-        for sInd, (times, rewards, rates) in enumerate(config["options"]):
+        if options is None:
+            options = config["options"]
+
+        for sInd, (times, rewards, rates) in enumerate(options):
             if sInd in visited or last_good[sInd] < lo or times.size == 0:
                 continue
 
@@ -1221,6 +1237,19 @@ class LIFESurveySimulation(SurveySimulation):
             config["covered"] |= (
                 config["coverage_thresholds"][sInd] <= exposure
             )
+
+        if "recovery_covered" in config:
+            config["recovery_covered"] |= (
+                config["coverage_thresholds"][sInd] <= exposure
+            )
+
+        if "recovery_options" in config:
+            planned_times = config["options"][sInd][0]
+
+            if not np.any(planned_times == exposure):
+                config["recovery_visits"].append(
+                    (int(sInd), float(exposure))
+                )
 
         self.starVisits[sInd] += 1
 
