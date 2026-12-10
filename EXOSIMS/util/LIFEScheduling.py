@@ -1080,8 +1080,24 @@ def refine_probability_allocation(
 
     indices = np.flatnonzero(initial_days > 0)
 
-    if indices.size == 0:
+    diagnostics = {
+        "solver_attempted": False,
+        "solver_success": None,
+        "solver_iterations": 0,
+        "solver_message": None,
+        "accepted": False,
+        "reason": None,
+        "n_variables": int(indices.size),
+    }
+
+    self._life_slsqp_secondary_optimization = diagnostics
+
+    def retain_initial(reason):
+        diagnostics["reason"] = reason
         return initial.copy()
+
+    if indices.size == 0:
+        return retain_initial("no_active_targets")
 
     total = float(budget.to_value(u.day))
 
@@ -1129,7 +1145,7 @@ def refine_probability_allocation(
     )
 
     if available - lower.sum() <= 1e-10:
-        return initial.copy()
+        return retain_initial("no_redistributable_time")
 
     previous_config = getattr(
         comp, "_continuous_completeness_config", None
@@ -1174,8 +1190,15 @@ def refine_probability_allocation(
                 n_bins=previous_bins,
             )
 
+    diagnostics.update(
+        solver_attempted=True,
+        solver_success=bool(result.success),
+        solver_iterations=int(result.nit),
+        solver_message=str(result.message),
+    )
+
     if not result.success:
-        return initial.copy()
+        return retain_initial("solver_failure")
 
     optimized = np.asarray(result.x, dtype=float)
 
@@ -1186,7 +1209,7 @@ def refine_probability_allocation(
         or np.any(optimized > upper)
         or optimized.sum() > available + 1e-10
     ):
-        return initial.copy()
+        return retain_initial("infeasible_solution")
 
     candidate = initial_days.copy()
     candidate[indices] = optimized
@@ -1199,8 +1222,11 @@ def refine_probability_allocation(
         candidate, thresholds
     )
 
+    diagnostics["initial_probability"] = original_probability
+    diagnostics["candidate_probability"] = candidate_probability
+
     if candidate_probability < original_probability:
-        return initial.copy()
+        return retain_initial("probability_loss")
 
     def exact_expected_yield(times):
         statistics = comp.get_ppop_detection_statistics(
@@ -1215,11 +1241,17 @@ def refine_probability_allocation(
             np.sum(statistics["expected_detections"])
         )
 
-    if (
-        exact_expected_yield(optimized)
-        <= exact_expected_yield(t0)
-    ):
-        return initial.copy()
+    initial_yield = exact_expected_yield(t0)
+    candidate_yield = exact_expected_yield(optimized)
+
+    diagnostics["initial_expected_yield"] = initial_yield
+    diagnostics["candidate_expected_yield"] = candidate_yield
+
+    if candidate_yield <= initial_yield:
+        return retain_initial("no_exact_yield_improvement")
+
+    diagnostics["accepted"] = True
+    diagnostics["reason"] = "accepted"
 
     return candidate * u.day
 

@@ -1170,6 +1170,56 @@ class TestLIFESurveySimulation(unittest.TestCase):
             [1.0, 1.0],
         )
 
+        diagnostics = sim._life_slsqp_secondary_optimization
+
+        self.assertTrue(diagnostics["solver_attempted"])
+        self.assertTrue(diagnostics["solver_success"])
+        self.assertTrue(diagnostics["accepted"])
+
+        self.assertEqual(
+            diagnostics["reason"],
+            "accepted",
+        )
+
+        self.assertAlmostEqual(
+            diagnostics["initial_probability"], 1.0
+        )
+
+        self.assertAlmostEqual(
+            diagnostics["candidate_probability"], 1.0
+        )
+
+        self.assertAlmostEqual(
+            diagnostics["initial_expected_yield"], 1.0
+        )
+
+        self.assertAlmostEqual(
+            diagnostics["candidate_expected_yield"], 1.5
+        )
+
+        unchanged = refine_probability_allocation(
+            sim,
+            2.2 * u.day,
+            mode,
+            initial,
+            thresholds,
+        )
+
+        np.testing.assert_array_equal(
+            unchanged.to_value(u.day),
+            initial.to_value(u.day),
+        )
+
+        diagnostics = sim._life_slsqp_secondary_optimization
+
+        self.assertFalse(diagnostics["solver_attempted"])
+        self.assertFalse(diagnostics["accepted"])
+
+        self.assertEqual(
+            diagnostics["reason"],
+            "no_redistributable_time",
+        )
+
     def test_life_slsqp_expected_yield_fallback(self):
         """Preserve probability priority during dynamic optimization."""
         survey, mode = self._make_life_scheduler()
