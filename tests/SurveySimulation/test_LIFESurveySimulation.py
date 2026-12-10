@@ -1188,7 +1188,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
                 tl = survey.TargetList
 
-                if policy in ("greedy", "slsqp"):
+                if policy in ("greedy", "random", "slsqp"):
                     for sInd in range(tl.nStars):
                         matrix = survey.Completeness.get_ppop_detection_times(
                             tl,
@@ -1458,9 +1458,35 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 random_seed=42,
             )
 
+            config = survey._life_lookahead_config
+
+            np.testing.assert_allclose(
+                config["options"][0][0],
+                [1.0],
+            )
+
+            np.testing.assert_allclose(
+                config["options"][1][0],
+                [2.0],
+            )
+
             action = survey._life_lookahead_search(
                 0.0,
                 frozenset(),
+            )
+
+            expected_star = min(
+                (0, 1),
+                key=lambda i: config["random_priority"][i],
+            )
+
+            self.assertEqual(action[0], expected_star)
+
+            self.assertAlmostEqual(
+                action[1],
+                survey.TargetList.int_tmin[
+                    expected_star
+                ].to_value(u.day),
             )
 
             if _ == 0:

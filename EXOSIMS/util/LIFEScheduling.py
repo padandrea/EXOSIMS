@@ -1272,16 +1272,12 @@ def select_greedy_reference(actions, config):
 # ============================================================
 
 def select_random_reference(actions, config):
-    """Select a target using the existing randomized priority."""
+    """Select a feasible target using randomized priority."""
     priority = config["random_priority"]
 
     return min(
         actions,
-        key=lambda action: (
-            priority[action[0]],
-            -action[3] / action[2],
-            action[1],
-        ),
+        key=lambda action: priority[action[0]],
     )
 
 
@@ -1388,10 +1384,10 @@ def configure_life_chronological_policy(
 ):
     """Configure a chronological LIFE scheduling policy.
 
-    Greedy scheduling ranks targets by detection probability at
-    fixed reference integration times. Randomized scheduling uses
-    variable exposure candidates. Allocation-based policies use
-    common visibility and resource filtering.
+    Greedy and randomized scheduling use fixed reference integration
+    times and differ only in their target selection criteria.
+    Allocation-based policies use common visibility and resource
+    filtering.
     SLSQP defaults to dynamic warm-start reoptimization, as upstream does.
     Set slsqp_static_opt_times=True to retain fixed integration times.
     Both modes use fixed-reference LIFE planning physics and maxC dispatch
@@ -1447,14 +1443,11 @@ def configure_life_chronological_policy(
 
         return
 
-    if policy == "random":
-        rng = np.random.default_rng(random_seed)
+    if policy in ("greedy", "random"):
+        if policy == "random":
+            rng = np.random.default_rng(random_seed)
+            config["random_priority"] = rng.permutation(TL.nStars)
 
-        config["random_priority"] = rng.permutation(TL.nStars)
-
-        return
-
-    if policy == "greedy":
         first_detection_times = []
         options = []
 
