@@ -1388,9 +1388,10 @@ def configure_life_chronological_policy(
 ):
     """Configure a chronological LIFE scheduling policy.
 
-    Greedy and randomized scheduling share the Lookahead
-    exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
-    initialize allocations and use common visibility filtering.
+    Greedy scheduling ranks targets by detection probability at
+    fixed reference integration times. Randomized scheduling uses
+    variable exposure candidates. Allocation-based policies use
+    common visibility and resource filtering.
     SLSQP defaults to dynamic warm-start reoptimization, as upstream does.
     Set slsqp_static_opt_times=True to retain fixed integration times.
     Both modes use fixed-reference LIFE planning physics and maxC dispatch
@@ -1455,14 +1456,11 @@ def configure_life_chronological_policy(
 
     if policy == "greedy":
         first_detection_times = []
+        options = []
 
-        for sInd in range(TL.nStars):
-            matrix = comp.get_ppop_detection_times(
-                TL,
-                sInd,
-                mode,
-            ).to_value(u.day)
+        reference_times = TL.int_tmin.to_value(u.day)
 
+        for sInd, matrix in enumerate(config["planning_matrices"]):
             first = np.min(
                 matrix,
                 axis=1,
@@ -1471,7 +1469,44 @@ def configure_life_chronological_policy(
 
             first_detection_times.append(np.sort(first))
 
+            exposure = float(reference_times[sInd])
+
+            if (
+                not np.isfinite(exposure)
+                or exposure <= 0
+                or exposure > config["cutoff"]
+            ):
+                options.append(
+                    (np.empty(0), np.empty(0), np.empty(0))
+                )
+                continue
+
+            reward = float(
+                np.count_nonzero(matrix <= exposure)
+                / matrix.shape[0]
+            )
+
+            if reward <= 0:
+                options.append(
+                    (np.empty(0), np.empty(0), np.empty(0))
+                )
+                continue
+
+            cost = (
+                config["overhead"]
+                + config["multiplier"] * exposure
+            )
+
+            options.append(
+                (
+                    np.array([exposure]),
+                    np.array([reward]),
+                    np.array([reward / cost]),
+                )
+            )
+
         config["first_detection_times"] = first_detection_times
+        config["options"] = options
 
         return
 
