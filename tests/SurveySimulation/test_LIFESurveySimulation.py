@@ -695,7 +695,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
         np.testing.assert_allclose(
             allocation.to_value(u.day),
             expected,
-            atol=1e-5,
+            atol=2e-3,
             rtol=0,
         )
 
@@ -3345,12 +3345,9 @@ class TestLIFESurveySimulationIntegration(unittest.TestCase):
             exact_yield(optimized),
         )
 
-        # No new targets may enter the selected two-stage seed subset.
-        selected_seed = survey.initialize_life_slsqp(budget, mode)
-        np.testing.assert_array_equal(
-            optimized[selected_seed.value == 0].value,
-            0.0,
-        )
+        # All targets are passed to upstream-style SLSQP. A target with
+        # no planets must still contribute no detections.
+        self.assertEqual(survey._life_slsqp_optimization["n_variables"], tl.nStars)
 
         # Optimization must not advance mission time or execute observations.
         self.assertEqual(

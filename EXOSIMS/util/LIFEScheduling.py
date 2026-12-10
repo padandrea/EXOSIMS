@@ -761,231 +761,136 @@ def initialize_life_slsqp(self, budget, mode, n_bins=400, objective="E",
 
 
 def optimize_life_expected_yield(
-    self,
-    budget,
-    mode,
-    n_bins=400,
-    objective="E",
-    thresholds=None,
+    self, budget, mode, n_bins=400, objective="E", thresholds=None,
 ):
-    """Optimize LIFE E or P using BILP and SLSQP.
+    """Upstream-style all-target SLSQP with LIFE E or joint P.
 
-    Args:
-        budget (astropy.units.Quantity):
-            Total available observing time, including overhead.
-        mode (dict):
-            LIFE reference detection observing mode.
-        n_bins (int):
-            Number of time intervals for continuous completeness.
-
-    Returns:
-        astropy.units.Quantity:
-            Optimized science integration times in days for all targets.
-
-    Notes:
-        Uses the better of fixed-time and fixed-epsilon BILP seeds.
-        Observation overhead is reserved for the selected subset
-        throughout optimization.
-
-        The final allocation is evaluated using exact population
-        statistics. Retain the BILP allocation if SLSQP reduces
-        the exact selected mission objective.
-
-        This is a static allocation with a fixed candidate subset.
+    Preserve upstream active-time masking, overhead constraint, all-target
+    bounds, and default SLSQP settings. LIFE uses charged integration time
+    (timeMultiplier) and its instrument cutoff. Exact scoring guards against
+    loss from empirical completeness smoothing. Fixed reference physics only.
     """
     if objective not in ("E", "P"):
         raise ValueError("Objective must be E or P.")
-
-    if objective == "E":
-        initial = self.initialize_life_slsqp(budget, mode, n_bins=n_bins)
-
-    else:
-        if not isinstance(n_bins, (int, np.integer)) or n_bins < 2:
-            raise ValueError("Invalid probability smoothing resolution.")
-
-        TL = self.TargetList
-
+    if not isinstance(n_bins, (int, np.integer)) or n_bins < 2:
+        raise ValueError("Invalid LIFE completeness resolution.")
+    TL = self.TargetList
+    comp = self.Completeness
+    sInds = np.arange(TL.nStars)
+    if objective == "P":
         if thresholds is None:
             thresholds = np.stack([
-                np.min(
-                    self.Completeness.get_ppop_detection_times(
-                        TL, i, mode
-                    ).to_value(u.day),
-                    axis=1,
-                    initial=np.inf,
-                )
-                for i in range(TL.nStars)
+                np.min(comp.get_ppop_detection_times(TL, i, mode).to_value(u.day),
+                       axis=1, initial=np.inf)
+                for i in sInds
             ])
-
-        _, thresholds = _joint_probability_inputs(
-            np.zeros(TL.nStars), thresholds
-        )
-
+        _, thresholds = _joint_probability_inputs(np.zeros(TL.nStars), thresholds)
         initial = self.initialize_life_slsqp(
-            budget,
-            mode,
-            n_bins=n_bins,
-            objective="P",
-            thresholds=thresholds,
-        )
-
-    sInds = np.flatnonzero(initial.to_value(u.day) > 0)
-
-    if sInds.size == 0:
-        return initial
-
-    TL = self.TargetList
-    OS = self.OpticalSystem
-    Obs = self.Observatory
+            budget, mode, n_bins=n_bins, objective="P", thresholds=thresholds)
+    else:
+        initial = self.initialize_life_slsqp(budget, mode, n_bins=n_bins)
 
     total = float(budget.to_value(u.day))
-
-    overhead = float((Obs.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
-
+    overhead = float((self.Observatory.settlingTime + mode["syst"]["ohTime"]).to_value(u.day))
     multiplier = float(mode["timeMultiplier"])
+    upper = min((total - overhead) / multiplier,
+                float(self.OpticalSystem.intCutoff.to_value(u.day)) / multiplier)
+    # Upstream objective uses >=0.1 s; use the same boundary for charging
+    # and final cleanup to avoid a zero-cost observation at exactly 0.1 s.
+    active_min = (0.1 * u.s).to_value(u.day)
+    t0 = initial.to_value(u.day).copy()
+    if t0.shape != (TL.nStars,) or np.any(~np.isfinite(t0)) or np.any(t0 < 0):
+        raise RuntimeError("Invalid initial LIFE allocation.")
+    if not np.any(t0 > 0):
+        return initial
+    if upper <= 0 or np.any(t0 > upper + 1e-10):
+        raise RuntimeError("Initial LIFE allocation is infeasible.")
 
-    science_budget = (total - sInds.size * overhead) / multiplier
+    def cost(t):
+        active = t >= active_min
+        return float(multiplier * np.sum(t[active]) + overhead * np.count_nonzero(active))
 
-    upper = min(
-        science_budget,
-        float(OS.intCutoff.to_value(u.day)) / multiplier,
-    )
+    # Apply upstream minimum exposure before exact seed comparison.
+    t0[t0 < active_min] = 0.0
+    if cost(t0) > total + 1e-10:
+        raise RuntimeError("Initial LIFE allocation exceeds budget.")
 
-    if upper <= 0:
-        raise RuntimeError("No science time remains after overhead.")
-
-    t0 = initial[sInds].to_value(u.day)
-
-    if np.sum(t0) > science_budget + 1e-10 or np.any(t0 > upper + 1e-10):
-        raise RuntimeError("Initial BILP allocation is infeasible.")
+    def objective_function(t):
+        active = t >= active_min
+        gradient = np.zeros_like(t)
+        if not np.any(active):
+            return 0.0, gradient
+        if objective == "E":
+            value, grad = self.life_expected_yield_objective(t[active], sInds[active], mode)
+            gradient[active] = grad
+            return value, gradient
+        value, grad, _ = smooth_joint_probability(t[active], thresholds[active], upper / n_bins)
+        gradient[active] = -grad
+        return -value, gradient
 
     constraints = {
         "type": "ineq",
-        "fun": lambda t: science_budget - np.sum(t),
-        "jac": lambda t: -np.ones_like(t),
+        "fun": lambda t: total - cost(t),
+        # Upstream uses a constant Jacobian despite the active-time step.
+        "jac": lambda t: -np.full_like(t, multiplier),
     }
-
-    bounds = [(0.0, upper)] * sInds.size
-
-    previous_config = getattr(
-        self.Completeness,
-        "_continuous_completeness_config",
-        None,
-    )
-
-    if objective == "E":
-        objective_function = self.life_expected_yield_objective
-        objective_args = (sInds, mode)
-
-    else:
-        selected_thresholds = thresholds[sInds]
-        width = upper / n_bins
-
-        def objective_function(t):
-            probability, gradient, _ = smooth_joint_probability(
-                t, selected_thresholds, width
-            )
-
-            return -probability, -gradient
-
-        objective_args = ()
-
+    previous_config = getattr(comp, "_continuous_completeness_config", None)
     try:
         if objective == "E":
-            self.Completeness.configure_continuous_completeness(
-                max_time=upper * u.day,
-                n_bins=n_bins,
-            )
-
+            comp.configure_continuous_completeness(max_time=upper * u.day, n_bins=n_bins)
         result = minimize(
-            objective_function,
-            np.minimum(t0, upper),
-            args=objective_args,
-            jac=True,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=constraints,
-            options={
-                "maxiter": 200,
-                "ftol": 1e-9,
-            },
+            objective_function, np.minimum(t0, upper), jac=True, method="SLSQP",
+            bounds=[(0.0, upper)] * TL.nStars, constraints=constraints,
+            options={"maxiter": 60, "ftol": 1e-3},
         )
-
     finally:
         if objective == "E":
             if previous_config is None:
-                self.Completeness.configure_continuous_completeness()
+                comp.configure_continuous_completeness()
             else:
                 seconds, previous_bins = previous_config
-
-                self.Completeness.configure_continuous_completeness(
-                    max_time=seconds * u.s,
-                    n_bins=previous_bins,
-                )
+                comp.configure_continuous_completeness(max_time=seconds * u.s, n_bins=previous_bins)
 
     if not result.success:
         raise RuntimeError(f"LIFE SLSQP optimization failed: {result.message}")
-
-    optimized = np.asarray(result.x, dtype=float)
-
-    if (
-        optimized.shape != t0.shape
-        or np.any(~np.isfinite(optimized))
-        or np.any(optimized < -1e-10)
-        or np.any(optimized > upper + 1e-10)
-        or np.sum(optimized) > science_budget + 1e-10
-    ):
-        raise RuntimeError("LIFE SLSQP returned an infeasible allocation.")
-
+    optimized = np.asarray(result.x, dtype=float).copy()
+    if (optimized.shape != t0.shape or np.any(~np.isfinite(optimized))
+            or np.any(optimized < -1e-10) or np.any(optimized > upper + 1e-10)):
+        raise RuntimeError("LIFE SLSQP returned invalid integration times.")
     optimized = np.clip(optimized, 0.0, upper)
+    optimized[optimized < active_min] = 0.0
+    # Upstream ftol permits small constraint residuals. Enforce the hard
+    # physical budget, rather than silently accepting a time overrun.
+    excess = cost(optimized) - total
+    if excess > 1e-3 + 1e-10:
+        raise RuntimeError("LIFE SLSQP exceeded budget beyond solver tolerance.")
+    if excess > 0:
+        available = total - overhead * np.count_nonzero(optimized)
+        if available < 0:
+            raise RuntimeError("LIFE SLSQP overhead exceeds budget.")
+        optimized *= available / (multiplier * optimized.sum())
+        optimized[optimized < active_min] = 0.0
+    if cost(optimized) > total + 1e-9:
+        raise RuntimeError("LIFE SLSQP budget repair failed.")
 
-    # Repair small numerical violations of the time constraint.
-    used_time = np.sum(optimized)
+    def exact(t):
+        if objective == "P":
+            return exact_joint_probability(t, thresholds)
+        return float(np.sum(comp.get_ppop_detection_statistics(
+            t * u.day, TL, sInds, mode, continuous=False)["expected_detections"]))
 
-    if used_time > science_budget:
-        optimized *= science_budget / used_time
-
-    if objective == "E":
-        initial_statistics = self.Completeness.get_ppop_detection_statistics(
-            t0 * u.day,
-            TL,
-            sInds,
-            mode,
-            continuous=False,
-        )
-
-        optimized_statistics = self.Completeness.get_ppop_detection_statistics(
-            optimized * u.day,
-            TL,
-            sInds,
-            mode,
-            continuous=False,
-        )
-
-        initial_yield = np.sum(
-            initial_statistics["expected_detections"]
-        )
-
-        optimized_yield = np.sum(
-            optimized_statistics["expected_detections"]
-        )
-
-    else:
-        initial_yield = exact_joint_probability(
-            t0, selected_thresholds
-        )
-
-        optimized_yield = exact_joint_probability(
-            optimized, selected_thresholds
-        )
-
-    if optimized_yield < initial_yield:
-        return initial
-
-    allocation = np.zeros(TL.nStars) * u.day
-    allocation[sInds] = optimized * u.day
-
-    return allocation
+    initial_score = exact(t0)
+    final_score = exact(optimized)
+    fallback = final_score < initial_score
+    self._life_slsqp_optimization = {
+        "solver_success": bool(result.success), "solver_iterations": int(result.nit),
+        "solver_message": str(result.message), "initial_reward": initial_score,
+        "optimized_reward": final_score, "returned_seed": bool(fallback),
+        "n_variables": int(TL.nStars), "budget_repair_days": max(0.0, excess),
+    }
+    if fallback:
+        return t0 * u.day
+    return optimized * u.day
 
 
 # ============================================================

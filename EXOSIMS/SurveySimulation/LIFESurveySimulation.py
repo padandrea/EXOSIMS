@@ -713,14 +713,13 @@ class LIFESurveySimulation(SurveySimulation):
 
         Notes:
             Uses the better of fixed-time and fixed-epsilon BILP seeds.
-            Observation overhead is reserved for the selected subset
-            throughout optimization.
+            Observation overhead is charged for active targets.
 
             The final allocation is evaluated using exact population
             statistics. Retain the BILP allocation if SLSQP reduces
             the exact selected mission objective.
 
-            This is a static allocation with a fixed candidate subset.
+            This is a static allocation over all target indices.
         """
         return scheduling.optimize_life_expected_yield(
             self,
