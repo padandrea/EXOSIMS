@@ -1219,8 +1219,9 @@ def configure_life_chronological_policy(
 
     Greedy and randomized scheduling share the Lookahead
     exposure candidates. LIFEsimFT Greedy, SLSQP and AYO
-    construct static allocations and use a common
-    visibility-aware dispatch.
+    construct static allocations and use common visibility filtering.
+    SLSQP uses upstream maxC dispatch (joint marginal P for the extension),
+    with fixed integration times, equivalent in intent to staticOptTimes=True.
     """
     if policy not in (
         "greedy", "lookahead", "random",
@@ -1415,6 +1416,22 @@ def configure_life_chronological_policy(
 
     config["planned_allocation"] = allocation.copy()
 
+    if policy == "slsqp":
+        # Upstream staticOptTimes=True: retain the initialized integration
+        # times. Dynamic reoptimization is not implemented by this path.
+        config["slsqp_static_opt_times"] = True
+        if not isinstance(random_seed, (int, np.integer)) or random_seed < 0:
+            raise ValueError("SLSQP tie seed must be a nonnegative integer.")
+        config["slsqp_random_seed"] = int(random_seed)
+        if objective == "P":
+            config["coverage_thresholds"] = np.stack([
+                np.min(matrix, axis=1, initial=np.inf)
+                for matrix in config["planning_matrices"]
+            ])
+            config["covered"] = np.zeros(
+                config["coverage_thresholds"].shape[1], dtype=bool
+            )
+
     statistics = comp.get_ppop_detection_statistics(
         allocation * u.day,
         TL,
@@ -1428,7 +1445,8 @@ def configure_life_chronological_policy(
         allocation,
         statistics["expected_detections"],
     ):
-        if exposure > 0 and reward > 0:
+        minimum = (1.0 * u.s).to_value(u.day) if policy == "slsqp" else 0.0
+        if exposure > 0 and exposure >= minimum and reward > 0:
             rate = reward / (overhead + multiplier * exposure)
 
             options.append(
@@ -1451,6 +1469,32 @@ def configure_life_chronological_policy(
     config["options"] = options
 
 
+def select_slsqp_target(actions, config, visited):
+    """Upstream maxC dispatch, adapted to LIFE E and conditional joint P.
+
+    The input actions are already visibility- and resource-filtered. E uses
+    absolute expected count; P uses marginal coverage of planning universes
+    not yet covered. Neither divides reward by observing time. Upstream
+    randomly breaks maximum-completeness ties; use a dedicated reproducible
+    per-decision RNG so independent evaluation universes cannot affect ties.
+    Reject exposures below the upstream one-second observation minimum before
+    ranking, rather than rejecting a selected short exposure after ranking.
+    """
+    minimum = (1.0 * u.s).to_value(u.day)
+    candidates = [a for a in actions if a[1] >= minimum and a[3] > 0]
+    if not candidates:
+        return None
+    maximum = max(a[3] for a in candidates)
+    ties = sorted((a for a in candidates if a[3] == maximum),
+                  key=lambda a: (a[0], a[1]))
+    if len(ties) == 1:
+        return ties[0]
+    rng = np.random.default_rng(np.random.SeedSequence(
+        [config["slsqp_random_seed"], *sorted(int(i) for i in visited)]
+    ))
+    return ties[int(rng.integers(len(ties)))]
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
@@ -1470,5 +1514,8 @@ def _life_lookahead_search(self, now, visited):
 
     if policy == "random":
         return select_random_reference(actions, config)
+
+    if policy == "slsqp":
+        return select_slsqp_target(actions, config, visited)
 
     return select_lookahead(self, now, visited, config)
