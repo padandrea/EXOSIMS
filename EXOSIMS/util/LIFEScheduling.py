@@ -1285,10 +1285,12 @@ def select_random_reference(actions, config):
 # Lookahead - Bounded beam search
 # ============================================================
 
-def select_lookahead(self, now, visited, config):
+def select_lookahead(
+    self, now, visited, config, *, expected_yield=False
+):
     """Run bounded beam search for expected yield or joint probability."""
     # State: time, visited targets, reward, first action, coverage.
-    coverage = config.get("covered")
+    coverage = None if expected_yield else config.get("covered")
 
     beam = [
         (now, frozenset(visited), 0.0, None, coverage)
@@ -1314,6 +1316,7 @@ def select_lookahead(self, now, visited, config):
                 current,
                 used,
                 covered=covered,
+                expected_yield=expected_yield,
             )
 
             if not actions:
@@ -1793,15 +1796,37 @@ def _life_lookahead_search(self, now, visited):
         actions = slsqp_dynamic_actions(self, now, visited, commit=True)
         return select_slsqp_target(actions, config, visited)
 
+    policy = config.get("policy", "lookahead")
+
     actions = self._life_lookahead_actions(
         now,
         visited,
     )
 
     if not actions:
-        return None
+        if (
+            policy == "lookahead"
+            and config.get("objective") == "P"
+        ):
+            _, future_actions = self._life_future_actions(
+                now,
+                visited,
+            )
 
-    policy = config.get("policy", "lookahead")
+            if not future_actions:
+                return select_lookahead(
+                    self,
+                    now,
+                    visited,
+                    config,
+                    expected_yield=True,
+                ) if self._life_lookahead_actions(
+                    now,
+                    visited,
+                    expected_yield=True,
+                ) else None
+
+        return None
 
     if policy == "greedy":
         return select_greedy_reference(actions, config)

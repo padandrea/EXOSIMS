@@ -1070,6 +1070,86 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 self.assertIsNone(epoch)
                 self.assertEqual(actions, [])
 
+    def test_life_lookahead_expected_yield_fallback(self):
+        """Preserve probability priority and continue with expected yield."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 5.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([5.0]) * u.day
+
+        grid = np.arange(0.0, 5.25, 0.25)
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        visible = np.ones((4, grid.size), dtype=bool)
+        visible[2, grid < 2.0] = False
+        survey.koMaps["nuller"] = visible
+
+        matrices = [
+            np.array([[1.0], [np.inf]]) * u.day,
+            np.array([[0.5], [np.inf]]) * u.day,
+            np.array([[np.inf], [1.0]]) * u.day,
+            np.empty((2, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        for depth in (1, 2, 3, 5):
+            with self.subTest(depth=depth):
+                survey.configure_life_chronological_policy(
+                    policy="lookahead",
+                    depth=depth,
+                    objective="P",
+                )
+
+                config = survey._life_lookahead_config
+                config["covered"][:] = [True, False]
+
+                # Probability remains improvable at a future epoch.
+                self.assertIsNone(
+                    survey._life_lookahead_search(
+                        0.0, frozenset({0})
+                    )
+                )
+
+                epoch, actions = survey._life_future_actions(
+                    0.0, frozenset({0})
+                )
+
+                self.assertGreater(epoch, 0.0)
+                self.assertEqual(
+                    {action[0] for action in actions}, {2}
+                )
+
+                # Once all universes are covered, continue with E.
+                config["covered"][:] = True
+
+                action = survey._life_lookahead_search(
+                    3.5, frozenset({0, 2})
+                )
+
+                self.assertIsNotNone(action)
+                self.assertEqual(action[0], 1)
+                self.assertAlmostEqual(action[1], 0.5)
+
+                self.assertTrue(np.all(config["covered"]))
+                self.assertEqual(config["objective"], "P")
+
+                # No remaining productive targets.
+                self.assertIsNone(
+                    survey._life_lookahead_search(
+                        4.25, frozenset({0, 1, 2})
+                    )
+                )
+
     def test_life_lookahead_closing_visibility_window(self):
         """Verify that lookahead can preserve a closing visibility window."""
         survey, mode = self._make_life_scheduler()

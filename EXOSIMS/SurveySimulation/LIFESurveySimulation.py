@@ -496,6 +496,19 @@ class LIFESurveySimulation(SurveySimulation):
                 visited,
             )
 
+            config = self._life_lookahead_config
+
+            if (
+                not actions
+                and config.get("policy") == "lookahead"
+                and config.get("objective") == "P"
+            ):
+                epoch, actions = self._life_future_actions(
+                    now,
+                    visited,
+                    expected_yield=True,
+                )
+
             if not actions or epoch <= now:
                 return False
 
@@ -943,11 +956,15 @@ class LIFESurveySimulation(SurveySimulation):
             "planning_matrices": planning_matrices,
         }
 
-    def _life_lookahead_actions(self, now, visited, covered=None):
+    def _life_lookahead_actions(
+        self, now, visited, covered=None, *, expected_yield=False
+    ):
         """Return feasible target and exposure choices at a future epoch."""
         config = self._life_lookahead_config
 
-        if covered is None:
+        if expected_yield:
+            covered = None
+        elif covered is None:
             covered = config.get("covered")
 
         grid = config["grid"]
@@ -1046,7 +1063,9 @@ class LIFESurveySimulation(SurveySimulation):
 
         return actions
 
-    def _life_future_actions(self, now, visited, covered=None):
+    def _life_future_actions(
+        self, now, visited, covered=None, *, expected_yield=False
+    ):
         """Find the next feasible epoch, including forced waiting."""
         config = self._life_lookahead_config
 
@@ -1054,11 +1073,16 @@ class LIFESurveySimulation(SurveySimulation):
                 and not config.get("slsqp_static_opt_times", True)):
             return scheduling.slsqp_future_actions(self, now, visited)
 
-        if covered is None:
+        if expected_yield:
+            covered = None
+        elif covered is None:
             covered = config.get("covered")
 
         actions = self._life_lookahead_actions(
-            now, visited, covered=covered
+            now,
+            visited,
+            covered=covered,
+            expected_yield=expected_yield,
         )
 
         if actions:
@@ -1098,6 +1122,7 @@ class LIFESurveySimulation(SurveySimulation):
                 float(epoch),
                 visited,
                 covered=covered,
+                expected_yield=expected_yield,
             )
 
             if actions:
