@@ -1791,7 +1791,9 @@ def select_slsqp_target(actions, config, visited):
     return ties[int(rng.integers(len(ties)))]
 
 
-def slsqp_dynamic_actions(self, now, visited, *, commit=False):
+def slsqp_dynamic_actions(
+    self, now, visited, *, commit=False, expected_yield=False
+):
     """Reoptimize eligible start-visible targets, then apply full keepout.
 
     This mirrors upstream calc_targ_intTime's warm-start solve. Previewing a
@@ -1808,7 +1810,9 @@ def slsqp_dynamic_actions(self, now, visited, *, commit=False):
         return []
     lo = max(np.searchsorted(grid, start - 1e-9) - 1, 0)
     last_good = config["next_bad"][:, lo] - 1
-    covered = config.get("covered")
+    covered = None if expected_yield else config.get("covered")
+    objective = "E" if expected_yield else config["objective"]
+
     if covered is not None and np.all(covered):
         return []
     warm = config["slsqp_warm_allocation"]
@@ -1824,7 +1828,7 @@ def slsqp_dynamic_actions(self, now, visited, *, commit=False):
     try:
         refined = refine_life_slsqp(
             self, remaining * u.day, config["mode"], warm * u.day,
-            n_bins=config["slsqp_n_bins"], objective=config["objective"],
+            n_bins=config["slsqp_n_bins"], objective=objective,
             thresholds=config.get("coverage_thresholds"),
             candidate_indices=indices, covered=covered,
         ).to_value(u.day)
@@ -1835,8 +1839,6 @@ def slsqp_dynamic_actions(self, now, visited, *, commit=False):
                     del self._life_slsqp_optimization
             else:
                 self._life_slsqp_optimization = previous
-    if commit:
-        warm[indices] = refined[indices]
     actions = []
     minimum = (1.0 * u.s).to_value(u.day)
     for i in indices:
@@ -1853,23 +1855,106 @@ def slsqp_dynamic_actions(self, now, visited, *, commit=False):
                                     "P", covered)
         if reward > 0:
             actions.append((int(i), exposure, overhead + multiplier * exposure, reward))
+
+    if commit and (actions or config["objective"] == "E"):
+        warm[indices] = refined[indices]
+
     return actions
 
 
-def slsqp_future_actions(self, now, visited):
+def slsqp_probability_gain_possible(self, now, visited):
+    """Check reachable probability gain within eligible visibility windows."""
+    config = self._life_lookahead_config
+    covered = config.get("covered")
+
+    if covered is None or np.all(covered):
+        return False
+
+    indices = np.array([
+        i for i in np.flatnonzero(config["slsqp_eligible"])
+        if i not in visited
+    ], dtype=int)
+
+    if indices.size == 0:
+        return False
+
+    thresholds = config["coverage_thresholds"][indices]
+
+    required = np.min(
+        thresholds[:, ~covered],
+        axis=1,
+        initial=np.inf,
+    )
+
+    minimum = (1.0 * u.s).to_value(u.day)
+    required = np.maximum(required, minimum)
+
+    grid = config["grid"]
+    overhead = config["overhead"]
+    multiplier = config["multiplier"]
+
+    epochs = np.concatenate((
+        [now],
+        grid[(grid > now + 1e-9) & (grid < config["end"])],
+    ))
+
+    for epoch in epochs:
+        start = epoch + overhead
+
+        if start < grid[0] or start >= config["end"]:
+            continue
+
+        lo = max(
+            np.searchsorted(grid, start - 1e-9) - 1,
+            0,
+        )
+
+        last_good = config["next_bad"][indices, lo] - 1
+
+        end = np.minimum(
+            config["end"],
+            grid[np.maximum(last_good, 0)],
+        )
+
+        capacity = np.minimum(
+            config["cutoff"],
+            (end - start - 1e-9) / multiplier,
+        )
+
+        if np.any(
+            (last_good >= lo)
+            & (required <= capacity)
+        ):
+            return True
+
+    return False
+
+
+def slsqp_future_actions(
+    self, now, visited, *, expected_yield=False
+):
     """Preview only strictly future epochs after the actual failed decision."""
     config = self._life_lookahead_config
     remaining = config["slsqp_eligible"] & (config["slsqp_warm_allocation"] > 0)
     if not any(i not in visited for i in np.flatnonzero(remaining)):
         return None, []
-    if "covered" in config and np.all(config["covered"]):
-        return None, []
+    if not expected_yield and "covered" in config:
+        if not slsqp_probability_gain_possible(
+            self, now, visited
+        ):
+            return None, []
     for epoch in config["grid"]:
         if epoch <= now + 1e-9:
             continue
         if epoch >= config["end"]:
             break
-        actions = slsqp_dynamic_actions(self, float(epoch), visited, commit=False)
+        actions = slsqp_dynamic_actions(
+            self,
+            float(epoch),
+            visited,
+            commit=False,
+            expected_yield=expected_yield,
+        )
         if actions:
             return float(epoch), actions
     return None, []
@@ -1881,7 +1966,25 @@ def _life_lookahead_search(self, now, visited):
 
     if (config.get("policy") == "slsqp"
             and not config.get("slsqp_static_opt_times", True)):
-        actions = slsqp_dynamic_actions(self, now, visited, commit=True)
+        actions = slsqp_dynamic_actions(
+            self, now, visited, commit=True
+        )
+
+        if (
+            not actions
+            and config["objective"] == "P"
+            and not slsqp_probability_gain_possible(
+                self, now, visited
+            )
+        ):
+            actions = slsqp_dynamic_actions(
+                self,
+                now,
+                visited,
+                commit=True,
+                expected_yield=True,
+            )
+
         return select_slsqp_target(actions, config, visited)
 
     policy = config.get("policy", "lookahead")

@@ -498,10 +498,25 @@ class LIFESurveySimulation(SurveySimulation):
 
             config = self._life_lookahead_config
 
+            policy = config.get("policy")
+
+            dynamic_slsqp = (
+                policy == "slsqp"
+                and not config.get("slsqp_static_opt_times", True)
+            )
+
             if (
                 not actions
-                and config.get("policy") == "lookahead"
                 and config.get("objective") == "P"
+                and (
+                    policy == "lookahead"
+                    or (
+                        dynamic_slsqp
+                        and not scheduling.slsqp_probability_gain_possible(
+                            self, now, visited
+                        )
+                    )
+                )
             ):
                 epoch, actions = self._life_future_actions(
                     now,
@@ -1071,7 +1086,12 @@ class LIFESurveySimulation(SurveySimulation):
 
         if (config.get("policy") == "slsqp"
                 and not config.get("slsqp_static_opt_times", True)):
-            return scheduling.slsqp_future_actions(self, now, visited)
+            return scheduling.slsqp_future_actions(
+                self,
+                now,
+                visited,
+                expected_yield=expected_yield,
+            )
 
         if expected_yield:
             covered = None

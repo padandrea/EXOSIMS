@@ -1070,6 +1070,108 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 self.assertIsNone(epoch)
                 self.assertEqual(actions, [])
 
+    def test_life_slsqp_expected_yield_fallback(self):
+        """Preserve probability priority during dynamic optimization."""
+        survey, mode = self._make_life_scheduler()
+
+        survey.Observatory.settlingTime = 0.0 * u.day
+        mode["syst"]["ohTime"] = 0.0 * u.day
+        mode["timeMultiplier"] = 1.0
+
+        tk = survey.TimeKeeping
+        tk.missionStart = tk.currentTimeAbs.copy()
+        tk.missionLife = 5.0 * u.day
+        tk.missionPortion = 1.0
+        tk.OBendTimes = np.array([5.0]) * u.day
+
+        grid = np.arange(0.0, 5.25, 0.25)
+        survey.koTimes = tk.missionStart + grid * u.day
+
+        visible = np.ones((4, grid.size), dtype=bool)
+        visible[2, grid < 2.0] = False
+        survey.koMaps["nuller"] = visible
+
+        matrices = [
+            np.array([[1.0], [np.inf]]) * u.day,
+            np.array([[0.5], [np.inf]]) * u.day,
+            np.array([[np.inf], [1.0]]) * u.day,
+            np.empty((2, 0)) * u.day,
+        ]
+
+        survey.Completeness.get_ppop_detection_times = Mock(
+            side_effect=lambda tl, sInd, mode: matrices[sInd]
+        )
+
+        survey.configure_life_chronological_policy(
+            policy="lookahead",
+            objective="P",
+        )
+
+        config = survey._life_lookahead_config
+
+        config.update(
+            policy="slsqp",
+            slsqp_static_opt_times=False,
+            slsqp_n_bins=400,
+            slsqp_warm_allocation=np.array([
+                1.0, 0.5, 1.0, 0.0
+            ]),
+            slsqp_eligible=np.array([
+                True, True, True, False
+            ]),
+            slsqp_random_seed=42,
+        )
+
+        config["covered"][:] = [True, False]
+
+        def mock_refine(
+            sim, budget, mode, initial, **kwargs
+        ):
+            return initial.copy()
+
+        with patch(
+            "EXOSIMS.util.LIFEScheduling.refine_life_slsqp",
+            side_effect=mock_refine,
+        ) as optimizer:
+
+            # A future probability improvement remains feasible.
+            action = survey._life_lookahead_search(
+                0.0, frozenset({0})
+            )
+
+            self.assertIsNone(action)
+
+            self.assertEqual(
+                optimizer.call_args.kwargs["objective"],
+                "P",
+            )
+
+            # Probability saturation permits expected-yield optimization.
+            config["covered"][:] = True
+
+            action = survey._life_lookahead_search(
+                3.5, frozenset({0, 2})
+            )
+
+            self.assertIsNotNone(action)
+            self.assertEqual(action[0], 1)
+            self.assertAlmostEqual(action[1], 0.5)
+
+            self.assertEqual(
+                optimizer.call_args.kwargs["objective"],
+                "E",
+            )
+
+            self.assertTrue(np.all(config["covered"]))
+            self.assertEqual(config["objective"], "P")
+
+            # Termination is valid after exhausting productive targets.
+            self.assertIsNone(
+                survey._life_lookahead_search(
+                    4.25, frozenset({0, 1, 2})
+                )
+            )
+
     def test_life_lookahead_expected_yield_fallback(self):
         """Preserve probability priority and continue with expected yield."""
         survey, mode = self._make_life_scheduler()
