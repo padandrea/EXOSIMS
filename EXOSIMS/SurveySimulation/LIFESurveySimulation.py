@@ -519,7 +519,7 @@ class LIFESurveySimulation(SurveySimulation):
 
             policy = config.get("policy")
 
-            if policy == "lifesimft_greedy_window":
+            if policy in scheduling.WINDOWED_POLICIES:
                 visit = scheduling.next_windowed_visit(
                     config, visited
                 )

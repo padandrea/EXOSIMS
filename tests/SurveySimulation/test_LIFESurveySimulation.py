@@ -1512,6 +1512,10 @@ class TestLIFESurveySimulation(unittest.TestCase):
             ("lifesimft_greedy", 1, "P"),
             ("lifesimft_greedy_window", 1, "E"),
             ("lifesimft_greedy_window", 1, "P"),
+            ("ayo_window", 1, "E"),
+            ("ayo_window", 1, "P"),
+            ("slsqp_window", 1, "E"),
+            ("slsqp_window", 1, "P"),
         )
 
         for policy, depth, objective in configurations:
@@ -1522,7 +1526,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
                 tl = survey.TargetList
 
-                if policy in ("greedy", "random", "slsqp"):
+                if policy in ("greedy", "random", "slsqp", "slsqp_window"):
                     for sInd in range(tl.nStars):
                         matrix = survey.Completeness.get_ppop_detection_times(
                             tl,
@@ -1556,7 +1560,7 @@ class TestLIFESurveySimulation(unittest.TestCase):
 
                 survey.run_sim()
 
-                if policy == "lifesimft_greedy_window":
+                if policy in ("lifesimft_greedy_window", "ayo_window", "slsqp_window"):
                     visits = survey._life_lookahead_config[
                         "windowed_visits"
                     ]

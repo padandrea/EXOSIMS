@@ -694,3 +694,43 @@ def test_original_ahgs_parity_with_unrestricted_visibility():
                                             objective, overhead=1, multiplier=1.5)
             np.testing.assert_array_equal(a, expected)
             check_witness(a, v, windows, budget, 1, 1.5)
+
+
+
+@pytest.mark.parametrize("objective", ["E", "P"])
+def test_windowed_ayo_and_slsqp_witness(objective):
+    from scipy.interpolate import PchipInterpolator
+    from EXOSIMS.util.LIFEScheduling import (
+        repair_window_seed, refine_windowed_slsqp, exact_window_score,
+    )
+    matrices = [np.array([[1.,2.],[1.,3.],[np.inf,np.inf]]),
+                np.array([[1.,2.],[np.inf,np.inf],[1.,3.]]),
+                np.array([[np.inf],[2.],[1.]])]
+    windows = [np.array([[0.,3.]]), np.array([[0.,3.]]), np.array([[5.,8.]])]
+    thresholds = np.stack([m.min(axis=1) for m in matrices])
+    x = np.linspace(0, 6, 61)
+    e_curves = [PchipInterpolator(x*86400., [np.count_nonzero(m<=t)/3 for t in x]) for m in matrices]
+    p_curves = [PchipInterpolator(x*86400., [(r<=t).mean() for t in x]) for r in thresholds]
+    options = []
+    for m in matrices:
+        ts = np.unique(m[np.isfinite(m)])
+        rewards = np.array([np.count_nonzero(m<=t)/3 for t in ts])
+        options.append((ts,rewards,rewards/(0.2+1.5*ts)))
+    a,v = allocate_ayo(e_curves if objective=="E" else p_curves, options, 8., .2, 1.5,
+                       objective=objective, thresholds=thresholds, windows=windows)
+    check_witness(a,v,windows,8.,.2,1.5)
+    assert np.any(a>0)
+    seed, order = repair_window_seed(np.array([2.,2.,1.]), matrices, windows,8.,.2,1.5,6.,objective,thresholds)
+    a,v,records = refine_windowed_slsqp(seed,order,matrices,e_curves,windows,8.,.2,1.5,6.,objective,thresholds)
+    check_witness(a,v,windows,8.,.2,1.5)
+    assert records
+    assert exact_window_score(a,matrices,objective,thresholds) >= exact_window_score(seed,matrices,objective,thresholds)
+
+
+def test_windowed_ayo_empty_windows():
+    from scipy.interpolate import PchipInterpolator
+    c = PchipInterpolator([0.,86400.,172800.],[0.,1.,1.])
+    a,v = allocate_ayo([c], [(np.array([1.]),np.array([1.]),np.array([1.]))],
+                      2.,0.,1.,windows=[np.empty((0,2))])
+    np.testing.assert_array_equal(a,[0.])
+    assert v == ()
