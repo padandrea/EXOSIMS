@@ -3,10 +3,13 @@
 import unittest
 
 import numpy as np
+import pytest
 
 from EXOSIMS.util.LIFEScheduling import (
     allocate_ayo,
     allocate_greedy,
+    allocate_windowed_greedy,
+    windows_from_keepout,
     exact_joint_probability,
     mission_reward,
     smooth_joint_probability,
@@ -593,3 +596,101 @@ class TestLIFEAYO(unittest.TestCase):
                 1.0,
                 objective="invalid",
             )
+
+
+def check_witness(allocation, visits, windows, budget, overhead=0, multiplier=1):
+    assert len(visits) == np.count_nonzero(allocation)
+    assert len({v.star for v in visits}) == len(visits)
+    last = 0
+    for v in visits:
+        assert v.departure >= last - 1e-10
+        assert v.start == pytest.approx(v.departure + overhead)
+        assert v.end == pytest.approx(v.start + multiplier * v.exposure)
+        assert v.exposure == allocation[v.star]
+        assert any(a <= v.start + 1e-10 and v.end <= b + 1e-10
+                   for a, b in windows[v.star])
+        last = v.end
+    assert last <= budget + 1e-10
+
+
+def test_competing_windows_and_later_insertion():
+    # A is most efficient, but B cannot share its 4-hour window.
+    # C can be placed in a later window instead.
+    matrices = [np.full((4, 1), 4.), np.full((3, 1), 3.), np.full((2, 1), 2.)]
+    # Aligned planning universe count.
+    matrices[1] = np.r_[matrices[1], [[np.inf]]]
+    matrices[2] = np.r_[matrices[2], [[np.inf], [np.inf]]]
+    windows = [[(0, 4)], [(0, 4)], [(6, 10)]]
+    a, v = allocate_windowed_greedy(matrices, windows, 10)
+    # Tied efficiency: larger gain wins, as in original aHGS.
+    np.testing.assert_array_equal(a, [4, 0, 2])
+    check_witness(a, v, windows, 10)
+
+
+def test_extension_is_one_visit_and_repacking_shifts_other_star():
+    matrices = [np.array([[1, 3], [1, 3]]), np.array([[2], [2]])]
+    windows = [[(0, 5)], [(0, 5)]]
+    a, v = allocate_windowed_greedy(matrices, windows, 5)
+    np.testing.assert_array_equal(a, [3, 2])
+    check_witness(a, v, windows, 5)
+
+
+def test_p_coverage_and_fallback():
+    matrices = [np.array([[1, 2], [np.inf, np.inf]]),
+                np.array([[1], [np.inf]]), np.array([[np.inf], [1]])]
+    windows = [[(0, 3)]] * 3
+    a, v = allocate_windowed_greedy(matrices, windows, 3, "P")
+    np.testing.assert_array_equal(a, [2, 0, 1])
+    check_witness(a, v, windows, 3)
+
+
+def test_overhead_multiplier_and_cutoff():
+    matrices = [np.array([[2, 3]]), np.array([[1]])]
+    windows = [[(1, 5)], [(6, 9)]]
+    a, v = allocate_windowed_greedy(matrices, windows, 9, overhead=1,
+                                    multiplier=2, cutoff=2)
+    np.testing.assert_array_equal(a, [2, 1])
+    check_witness(a, v, windows, 9, 1, 2)
+
+
+def test_keepout_conversion():
+    w = windows_from_keepout(np.arange(7.),
+                             np.array([[1, 1, 0, 1, 1, 0, 1]], dtype=bool),
+                             margin=0.01)
+    np.testing.assert_allclose(w[0], [[0, .99], [3.01, 3.99]])
+
+
+def test_randomized_feasible_witnesses():
+    rng = np.random.default_rng(42)
+    for objective in ["E", "P"]:
+        for _ in range(100):
+            matrices = rng.integers(1, 9, (6, 8, 3)).astype(float)
+            windows = [[(int(s), int(s + 4)), (int(s + 6), int(s + 10))]
+                       for s in rng.integers(0, 5, 6)]
+            a, v = allocate_windowed_greedy(matrices, windows, 15, objective,
+                                            overhead=1, multiplier=1.5)
+            check_witness(a, v, windows, 15, 1, 1.5)
+
+
+def test_insert_urgent_star_before_existing_late_visit():
+    matrices = [np.array([[2, 2], [2, 2]]), np.array([[2], [np.inf]])]
+    windows = [[(6, 10)], [(0, 2)]]
+    a, v = allocate_windowed_greedy(matrices, windows, 10)
+    np.testing.assert_array_equal(a, [2, 2])
+    assert [x.star for x in v] == [1, 0]
+    check_witness(a, v, windows, 10)
+
+
+def test_original_ahgs_parity_with_unrestricted_visibility():
+    rng = np.random.default_rng(31)
+    for objective in ["E", "P"]:
+        for _ in range(50):
+            matrices = rng.integers(1, 9, (6, 8, 3)).astype(float)
+            budget = 15
+            windows = [[(0, budget)]] * len(matrices)
+            expected = allocate_greedy(
+                matrices, budget, objective, overhead=1, multiplier=1.5)
+            a, v = allocate_windowed_greedy(matrices, windows, budget,
+                                            objective, overhead=1, multiplier=1.5)
+            np.testing.assert_array_equal(a, expected)
+            check_witness(a, v, windows, budget, 1, 1.5)

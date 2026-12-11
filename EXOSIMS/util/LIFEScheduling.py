@@ -1,5 +1,6 @@
 """LIFE-specific scheduling and allocation algorithms."""
 
+from dataclasses import dataclass
 from time import perf_counter, process_time
 
 import astropy.units as u
@@ -367,6 +368,181 @@ def allocate_greedy(
         raise RuntimeError("Greedy exceeded its observing budget.")
 
     return allocation
+
+
+# ============================================================
+# Visibility-aware aHGS - Chronological allocation
+# ============================================================
+
+@dataclass(frozen=True)
+class Visit:
+    star: int
+    departure: float  # start of overhead
+    start: float      # start of science
+    end: float        # end of charged exposure
+    exposure: float   # science integration time
+
+
+def windows_from_keepout(grid, visible, margin=2e-9):
+    """Convert sampled keepout to conservative closed science windows.
+
+    Default margin is in days, matching the native scheduler's 1e-9 d
+    boundary guard. For other units convert the margin explicitly.
+    A single visible sample cannot establish a positive-duration window.
+    """
+    grid = np.asarray(grid, dtype=float)
+    visible = np.asarray(visible)
+    if (grid.ndim != 1 or grid.size < 2 or not np.all(np.isfinite(grid))
+            or np.any(np.diff(grid) <= 0) or visible.ndim != 2
+            or visible.shape[1] != grid.size or visible.dtype != np.bool_
+            or not np.isfinite(margin) or margin < 0):
+        raise ValueError("Invalid sampled keepout grid.")
+    result = []
+    for row in visible:
+        edges = np.flatnonzero(np.diff(np.r_[False, row, False]))
+        intervals = []
+        for a, b in edges.reshape(-1, 2):
+            start = grid[a] + (margin if a else 0.0)
+            end = grid[b - 1] - margin
+            if end > start:
+                intervals.append((start, end))
+        result.append(np.asarray(intervals, dtype=float).reshape(-1, 2))
+    return result
+
+
+def allocate_windowed_greedy(matrices, windows, budget, objective="E", *,
+                             overhead=0.0, multiplier=1.0, cutoff=np.inf,
+                             star_ids=None):
+    """Allocate discrete aHGS increments subject to a feasible visit order.
+
+    Return (allocation, chronological_visits). New targets may be inserted
+    anywhere in the current order; existing targets extend in their existing
+    order. All visits may shift in time. This is a deterministic insertion
+    heuristic, not a complete feasibility solver over arbitrary permutations.
+    Inactive targets charge overhead once. P uses aligned universe coverage,
+    with E fallback only when no feasible positive marginal P remains.
+    """
+    matrices = tuple(np.asarray(m, dtype=float) for m in matrices)
+    windows = tuple(np.asarray(w, dtype=float).reshape(-1, 2) for w in windows)
+    n = len(matrices)
+    if (objective not in ("E", "P") or n == 0 or len(windows) != n
+            or not np.isfinite(budget) or budget < 0
+            or not np.isfinite(overhead) or overhead < 0
+            or not np.isfinite(multiplier) or multiplier < 1
+            or np.isnan(cutoff) or cutoff <= 0):
+        raise ValueError("Invalid allocation configuration.")
+    if star_ids is None:
+        star_ids = np.arange(n)
+    star_ids = np.asarray(star_ids)
+    if star_ids.shape != (n,) or np.unique(star_ids).size != n:
+        raise ValueError("Invalid star identifiers.")
+    options = []
+    universe_count = None
+    for matrix, w in zip(matrices, windows):
+        if (matrix.ndim != 2 or matrix.shape[0] == 0
+                or np.any(np.isnan(matrix) | (matrix <= 0))):
+            raise ValueError("Invalid detection thresholds.")
+        if universe_count is None:
+            universe_count = matrix.shape[0]
+        if matrix.shape[0] != universe_count:
+            raise ValueError("Planning universes are not aligned.")
+        if (not np.all(np.isfinite(w)) or np.any(w[:, 0] < 0)
+                or np.any(w[:, 1] <= w[:, 0])
+                or np.any(w[1:, 0] < w[:-1, 1])):
+            raise ValueError("Visibility windows must be sorted and disjoint.")
+        finite = matrix[np.isfinite(matrix) & (matrix <= cutoff)]
+        times, counts = np.unique(finite, return_counts=True)
+        first = np.min(matrix, axis=1, initial=np.inf)
+        options.append((times, np.cumsum(counts), first))
+
+    allocation = np.zeros(n)
+    covered = np.zeros(universe_count, dtype=bool)
+    order = []
+    visits = []
+
+    def pack():
+        """Earliest feasible schedule of the current fixed visit order."""
+        result = []
+        now = 0.0
+        for i in order:
+            w = windows[i]
+            starts = np.maximum(now + overhead, w[:, 0])
+            ends = starts + multiplier * allocation[i]
+            valid = np.flatnonzero(ends <= np.minimum(w[:, 1], budget))
+            if not valid.size:
+                raise RuntimeError("Accepted increment has no schedule witness.")
+            j = valid[0]
+            result.append(Visit(i, starts[j] - overhead, starts[j], ends[j],
+                                allocation[i]))
+            now = ends[j]
+        return result
+
+    while True:
+        # Earliest completion of each prefix; latest departure of each suffix.
+        prefix = np.r_[0.0, [v.end for v in visits]]
+        suffix = np.empty(len(order) + 1)
+        suffix[-1] = budget
+        for pos in range(len(order) - 1, -1, -1):
+            i = order[pos]
+            w = windows[i]
+            starts = np.minimum(w[:, 1], suffix[pos + 1]) - multiplier * allocation[i]
+            valid = np.flatnonzero(starts >= np.maximum(w[:, 0], overhead))
+            if not valid.size:
+                raise RuntimeError("Invalid suffix of schedule witness.")
+            suffix[pos] = starts[valid[-1]] - overhead
+        positions = {i: pos for pos, i in enumerate(order)}
+        used = multiplier * np.sum(allocation) + overhead * len(order)
+        remaining = budget - used
+        best_key = best = None
+        for i in np.argsort(star_ids):
+            w = windows[i]
+            if not w.size:
+                continue
+            old = allocation[i]
+            if i in positions:
+                # Keep this star's position; exclude its own reservation.
+                slots = np.array([positions[i]])
+                left = prefix[slots]
+                right = suffix[slots + 1]
+            else:
+                slots = np.arange(len(order) + 1)
+                left, right = prefix, suffix
+            starts = np.maximum(left[:, None] + overhead, w[None, :, 0])
+            ends = np.minimum(right[:, None], w[None, :, 1])
+            caps = np.max((ends - starts) / multiplier, axis=1)
+            slot = int(np.argmax(caps))
+            capacity = min(float(caps[slot]), cutoff)
+            times, cumulative, first = options[i]
+            costs = multiplier * (times - old) + (overhead if old == 0 else 0)
+            eligible = (times > old) & (costs <= remaining) & (times <= capacity)
+            if not np.any(eligible):
+                continue
+            ts, cost = times[eligible], costs[eligible]
+            previous = np.searchsorted(times, old, side="right")
+            old_count = cumulative[previous - 1] if previous else 0
+            e_gain = cumulative[eligible] - old_count
+            if objective == "P":
+                p_gain = np.searchsorted(np.sort(first[~covered]), ts, side="right")
+                priority = (p_gain > 0).astype(int)
+                gain = np.where(p_gain > 0, p_gain, e_gain)
+            else:
+                priority = np.ones_like(e_gain)
+                gain = e_gain
+            rates = gain / cost
+            j = np.lexsort((ts, cost, -gain, -rates, -priority))[0]
+            key = (int(priority[j]), float(rates[j]), int(gain[j]), -float(cost[j]))
+            if gain[j] > 0 and (best_key is None or key > best_key):
+                best_key = key
+                best = (int(i), float(ts[j]), int(slots[slot]))
+        if best is None:
+            break
+        i, exposure, slot = best
+        if allocation[i] == 0:
+            order.insert(slot, i)
+        allocation[i] = exposure
+        covered |= options[i][2] <= exposure
+        visits = pack()
+    return allocation, tuple(visits)
 
 
 # ============================================================
@@ -1740,6 +1916,7 @@ def configure_life_chronological_policy(
     if policy not in (
         "greedy", "lookahead", "random",
         "slsqp", "ayo", "lifesimft_greedy",
+        "lifesimft_greedy_window",
     ):
         raise ValueError("Unknown LIFE scheduling policy.")
 
@@ -1747,7 +1924,8 @@ def configure_life_chronological_policy(
         raise ValueError("Objective must be E or P.")
 
     if objective == "P" and policy not in (
-        "lifesimft_greedy", "lookahead", "slsqp", "ayo"
+        "lifesimft_greedy", "lookahead", "slsqp", "ayo",
+        "lifesimft_greedy_window",
     ):
         raise NotImplementedError(
             "P optimization is not yet implemented for this policy."
@@ -1879,7 +2057,34 @@ def configure_life_chronological_policy(
     overhead = config["overhead"]
     multiplier = config["multiplier"]
 
-    if budget <= overhead:
+    if policy == "lifesimft_greedy_window":
+        windows = windows_from_keepout(
+            config["grid"],
+            self.koMaps[mode["syst"]["name"]],
+        )
+
+        matrices = [
+            matrix + 1e-10
+            for matrix in config["planning_matrices"]
+        ]
+
+        allocation, visits = allocate_windowed_greedy(
+            matrices,
+            windows,
+            budget,
+            objective=objective,
+            overhead=overhead,
+            multiplier=multiplier,
+            cutoff=config["cutoff"],
+            star_ids=[
+                comp.PlanetPopulation.get_ppop_star_id(name)
+                for name in TL.Name
+            ],
+        )
+
+        config["windowed_visits"] = visits
+
+    elif budget <= overhead:
         allocation = np.zeros(TL.nStars)
 
     elif policy == "lifesimft_greedy":
@@ -2413,10 +2618,62 @@ def static_probability_actions(self, now, visited):
     return None, [], False
 
 
+def next_windowed_visit(config, visited):
+    """Return the first unexecuted reserved observation."""
+    return next(
+        (
+            visit
+            for visit in config["windowed_visits"]
+            if visit.star not in visited
+        ),
+        None,
+    )
+
+
 def _life_lookahead_search(self, now, visited):
     """Return the first action of a bounded lookahead search."""
     config = self._life_lookahead_config
     config["recovery_active"] = False
+
+    if config["policy"] == "lifesimft_greedy_window":
+        visit = next_windowed_visit(config, visited)
+
+        if visit is None:
+            return None
+
+        if now < visit.departure - 1e-10:
+            return None
+
+        if now > visit.departure + 1e-9:
+            raise RuntimeError(
+                "Visibility-aware aHGS missed a reserved visit."
+            )
+
+        matrix = config["planning_matrices"][visit.star]
+
+        reward = float(
+            np.count_nonzero(matrix <= visit.exposure)
+            / matrix.shape[0]
+        )
+
+        if config["objective"] == "P":
+            marginal = mission_reward(
+                config["coverage_thresholds"][visit.star]
+                <= visit.exposure,
+                "P",
+                config["covered"],
+            )
+
+            if marginal > 0:
+                reward = marginal
+
+        return (
+            visit.star,
+            visit.exposure,
+            config["overhead"]
+            + config["multiplier"] * visit.exposure,
+            reward,
+        )
 
     if (config.get("policy") == "slsqp"
             and not config.get("slsqp_static_opt_times", True)):

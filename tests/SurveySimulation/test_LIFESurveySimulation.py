@@ -1510,6 +1510,8 @@ class TestLIFESurveySimulation(unittest.TestCase):
             ("random", 1, "E"),
             ("lifesimft_greedy", 1, "E"),
             ("lifesimft_greedy", 1, "P"),
+            ("lifesimft_greedy_window", 1, "E"),
+            ("lifesimft_greedy_window", 1, "P"),
         )
 
         for policy, depth, objective in configurations:
@@ -1553,6 +1555,30 @@ class TestLIFESurveySimulation(unittest.TestCase):
                 )
 
                 survey.run_sim()
+
+                if policy == "lifesimft_greedy_window":
+                    visits = survey._life_lookahead_config[
+                        "windowed_visits"
+                    ]
+
+                    self.assertEqual(len(survey.DRM), len(visits))
+
+                    for drm, visit in zip(survey.DRM, visits):
+                        self.assertEqual(
+                            drm["star_ind"], visit.star
+                        )
+
+                        self.assertAlmostEqual(
+                            drm["arrival_time"].to_value(u.day),
+                            visit.departure,
+                            places=8,
+                        )
+
+                        self.assertAlmostEqual(
+                            drm["det_time"].to_value(u.day),
+                            visit.exposure,
+                            places=8,
+                        )
 
                 self.assertGreater(len(survey.DRM), 0)
 

@@ -519,6 +519,21 @@ class LIFESurveySimulation(SurveySimulation):
 
             policy = config.get("policy")
 
+            if policy == "lifesimft_greedy_window":
+                visit = scheduling.next_windowed_visit(
+                    config, visited
+                )
+
+                if visit is None or visit.departure <= now:
+                    return False
+
+                return TK.allocate_time(
+                    (visit.departure - now) * u.day,
+                    addExoplanetObsTime=(
+                        self.defaultAddExoplanetObsTime
+                    ),
+                )
+
             if (
                 config["objective"] == "P"
                 and (
