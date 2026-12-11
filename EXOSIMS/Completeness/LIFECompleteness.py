@@ -1,11 +1,16 @@
 """LIFE-specific completeness and Monte Carlo detection statistics."""
 
+from pathlib import Path
+import subprocess
+
 import astropy.units as u
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 from EXOSIMS.Prototypes.Completeness import Completeness
 from EXOSIMS.OpticalSystem.LIFEOpticalSystem import LIFEOpticalSystem
+from EXOSIMS.util.LIFEDetectionCache import LIFEDetectionCache
+from EXOSIMS.util.LIFEDetectionFingerprint import physical_inputs
 
 
 class LIFECompleteness(Completeness):
@@ -30,6 +35,111 @@ class LIFECompleteness(Completeness):
     """
 
     _modtype = "Completeness"
+
+    def __init__(
+        self,
+        minComp=0.1,
+        cachedir=None,
+        life_detection_cache_dir=None,
+        **specs,
+    ):
+        """Initialize optional persistent LIFE detection-time caching."""
+        self._life_detection_cache = (
+            None
+            if life_detection_cache_dir is None
+            else LIFEDetectionCache(life_detection_cache_dir)
+        )
+
+        self._persistent_detection_times = {}
+
+        self.life_detection_cache_stats = {
+            "memory_hits": 0,
+            "disk_hits": 0,
+            "misses": 0,
+            "invalid_entries": 0,
+        }
+
+        super().__init__(
+            minComp=minComp,
+            cachedir=cachedir,
+            **specs,
+        )
+
+        self._outspec["life_detection_cache_dir"] = (
+            None
+            if self._life_detection_cache is None
+            else str(self._life_detection_cache.directory)
+        )
+
+    def _detection_cache_provenance(self):
+        """Record the repository revision without using it as a cache key."""
+        if hasattr(self, "_life_cache_provenance"):
+            return self._life_cache_provenance
+
+        try:
+            revision = subprocess.check_output(
+                [
+                    "git", "-C",
+                    str(Path(__file__).resolve().parent),
+                    "rev-parse", "HEAD",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            revision = None
+
+        self._life_cache_provenance = {
+            "git_revision": revision,
+        }
+
+        return self._life_cache_provenance
+
+    def _get_persistent_detection_times(self, TL, sInd, mode):
+        """Return detection times and their physical fingerprint."""
+        cache = self._life_detection_cache
+
+        inputs = physical_inputs(self, TL, sInd, mode)
+        fingerprint = cache.fingerprint(inputs)
+
+        stats = self.life_detection_cache_stats
+
+        if fingerprint in self._persistent_detection_times:
+            stats["memory_hits"] += 1
+            return (
+                self._persistent_detection_times[fingerprint],
+                fingerprint,
+            )
+
+        n_universes = self.PlanetPopulation.ppop_total_universes
+
+        try:
+            matrix = cache.load(inputs, n_universes)
+        except (OSError, ValueError, KeyError, TypeError, EOFError):
+            stats["invalid_entries"] += 1
+            raise
+
+        if matrix is None:
+            stats["misses"] += 1
+
+            calculated = self._calculate_ppop_detection_times(
+                TL, sInd, mode
+            )
+
+            matrix = cache.store(
+                inputs,
+                calculated.to_value(u.s),
+                n_universes,
+                provenance=self._detection_cache_provenance(),
+            )
+        else:
+            stats["disk_hits"] += 1
+
+        times = u.Quantity(matrix, u.s, copy=False)
+
+        self._persistent_detection_times[fingerprint] = times
+
+        return times, fingerprint
 
     @staticmethod
     def detection_times_from_rates(
@@ -315,6 +425,26 @@ class LIFECompleteness(Completeness):
         }
 
     def get_ppop_detection_times(self, TL, sInd, mode):
+        """Return native reference detection times, optionally from disk."""
+        if (
+            isinstance(sInd, (bool, np.bool_))
+            or not isinstance(sInd, (int, np.integer))
+            or not 0 <= sInd < TL.nStars
+        ):
+            raise ValueError("sInd must identify a valid target star.")
+
+        if getattr(self, "_life_detection_cache", None) is None:
+            return self._calculate_ppop_detection_times(
+                TL, sInd, mode
+            )
+
+        times, _ = self._get_persistent_detection_times(
+            TL, sInd, mode
+        )
+
+        return times
+
+    def _calculate_ppop_detection_times(self, TL, sInd, mode):
         """Calculate reference detection times for one P-Pop target.
 
         Args:
@@ -524,6 +654,7 @@ class LIFECompleteness(Completeness):
         self._ppop_detection_cache = {}
         self._ppop_continuous_cache = {}
         self._ppop_detection_cache_scope = None
+        self._persistent_detection_times = {}
 
     def get_ppop_detection_statistics(
         self, intTimes, TL, sInds, mode, *, continuous=False
@@ -651,19 +782,29 @@ class LIFECompleteness(Completeness):
                 float(coords.dec.to_value(u.rad)),
             )
 
-            if key not in self._ppop_detection_cache:
-                self._ppop_detection_cache[key] = self.get_ppop_detection_times(
-                    TL,
-                    int(sInd),
-                    mode,
+            if getattr(self, "_life_detection_cache", None) is not None:
+                times, curve_key = self._get_persistent_detection_times(
+                    TL, int(sInd), mode
                 )
+                # Preserve the legacy benchmark cache interface.
+                self._ppop_detection_cache[key] = times
+            else:
+                if key not in self._ppop_detection_cache:
+                    self._ppop_detection_cache[key] = (
+                        self.get_ppop_detection_times(TL, int(sInd), mode)
+                    )
+
+                times = self._ppop_detection_cache[key]
+                curve_key = key
 
             if continuous:
-                if key not in self._ppop_continuous_cache:
-                    self._ppop_continuous_cache[key] = self._fit_detection_curves(
-                        self._ppop_detection_cache[key], max_seconds, n_bins
+                if curve_key not in self._ppop_continuous_cache:
+                    self._ppop_continuous_cache[curve_key] = (
+                        self._fit_detection_curves(
+                            times, max_seconds, n_bins
+                        )
                     )
-                curves = self._ppop_continuous_cache[key]
+                curves = self._ppop_continuous_cache[curve_key]
                 e_curve, e_derivative = curves["expected_detections"]
                 p_curve, p_derivative = curves["probability_at_least_one"]
                 expected[index] = e_curve(integration_time)
@@ -672,7 +813,7 @@ class LIFECompleteness(Completeness):
                 probability_derivative[index] = p_derivative(integration_time)
             else:
                 statistics = self.detection_statistics(
-                    self._ppop_detection_cache[key],
+                    times,
                     integration_time * u.s,
                 )
                 expected[index] = statistics["expected_detections"]

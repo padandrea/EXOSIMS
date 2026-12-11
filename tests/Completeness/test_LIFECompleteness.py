@@ -822,6 +822,184 @@ class TestLIFECompleteness(unittest.TestCase):
 
             self.assertEqual(evaluator.call_count, 5)
 
+    def test_persistent_detection_cache(self):
+        """Preserve native physics across independent cache instances."""
+        native, tl, mode = self.make_ppop_detection_case()
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+
+        def new_completeness():
+            pop = native.PlanetPopulation
+
+            return LIFECompleteness(
+                ppop_catalog=pop.ppop_catalog,
+                ppop_total_universes=pop.ppop_total_universes,
+                ppop_nstars=pop.ppop_nstars,
+                ppop_star_names=pop.ppop_star_names,
+                modules={
+                    "PlanetPopulation": "LIFEPlanetPopulation",
+                    "PlanetPhysicalModel": "LIFEPlanetPhysicalModel",
+                },
+                life_detection_cache_dir=directory.name,
+                cachedir=native.cachedir,
+                verbose=False,
+            )
+
+        cold = new_completeness()
+        warm = new_completeness()
+
+        # Include a star without any planetary records.
+        for index in (0, 1):
+            reference = native.get_ppop_detection_times(
+                tl, index, mode
+            )
+
+            calculated = cold.get_ppop_detection_times(
+                tl, index, mode
+            )
+
+            np.testing.assert_array_equal(
+                calculated.to_value(u.s),
+                reference.to_value(u.s),
+            )
+
+        self.assertEqual(
+            cold.life_detection_cache_stats["misses"], 2
+        )
+
+        with patch.object(
+            warm,
+            "_calculate_ppop_detection_times",
+            side_effect=AssertionError("Unexpected calculation"),
+        ), patch.object(
+            warm.PlanetPopulation,
+            "_load_ppop_data",
+            side_effect=AssertionError("Unexpected population loading"),
+        ):
+            for index in (0, 1):
+                loaded = warm.get_ppop_detection_times(
+                    tl, index, mode
+                )
+
+                reference = native.get_ppop_detection_times(
+                    tl, index, mode
+                )
+
+                np.testing.assert_array_equal(
+                    loaded.to_value(u.s),
+                    reference.to_value(u.s),
+                )
+
+                self.assertFalse(loaded.value.flags.writeable)
+
+            for hours in (1, 10, 100):
+                expected = native.get_ppop_detection_statistics(
+                    hours * u.h, tl, [0, 1], mode
+                )
+
+                actual = warm.get_ppop_detection_statistics(
+                    hours * u.h, tl, [0, 1], mode
+                )
+
+                for name in expected:
+                    np.testing.assert_array_equal(
+                        actual[name], expected[name]
+                    )
+
+            # Reordering must not invalidate physical matrices.
+            for name in (
+                "Name", "Teff", "radius", "dist",
+                "L", "diameter", "coords",
+            ):
+                setattr(tl, name, getattr(tl, name)[::-1])
+
+            warm.get_ppop_detection_times(tl, 0, mode)
+            warm.get_ppop_detection_times(tl, 1, mode)
+
+        self.assertFalse(
+            hasattr(warm.PlanetPopulation, "_ppop_data")
+        )
+
+        self.assertEqual(
+            warm.life_detection_cache_stats["misses"], 0
+        )
+
+        # Change the actual instrument configuration in place.
+        mode["SNR"] *= 2
+
+        updated = warm.get_ppop_detection_times(tl, 0, mode)
+        reference = native.get_ppop_detection_times(tl, 0, mode)
+
+        np.testing.assert_array_equal(
+            updated.to_value(u.s),
+            reference.to_value(u.s),
+        )
+
+        self.assertEqual(
+            warm.life_detection_cache_stats["misses"], 1
+        )
+
+        # Verify statistics do not reuse stale in-memory entries.
+        actual = warm.get_ppop_detection_statistics(
+            10 * u.h, tl, [0], mode
+        )
+
+        expected = native.detection_statistics(
+            reference, 10 * u.h
+        )
+
+        for name in expected:
+            self.assertEqual(actual[name][0], expected[name])
+
+    def test_persistent_cache_storage(self):
+        """Check persistent matrix integrity and invalidation."""
+        from EXOSIMS.util.LIFEDetectionCache import LIFEDetectionCache
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+
+        cache = LIFEDetectionCache(directory.name)
+
+        inputs = {
+            "star_id": 196,
+            "population": "test",
+            "snr": 5.0,
+            "baseline_m": 10.0,
+        }
+
+        matrix = np.array([
+            [3600.0, 7200.0],
+            [1800.0, np.inf],
+            [np.inf, np.inf],
+        ], dtype=np.float64)
+
+        self.assertIsNone(cache.load(inputs, 3))
+
+        cache.store(inputs, matrix, 3)
+
+        loaded = cache.load(inputs, 3)
+
+        np.testing.assert_array_equal(loaded, matrix)
+
+        self.assertIsInstance(loaded, np.memmap)
+        self.assertFalse(loaded.flags.writeable)
+
+        for changed in (
+            dict(inputs, snr=7.0),
+            dict(inputs, baseline_m=20.0),
+            dict(inputs, population="different"),
+        ):
+            self.assertIsNone(cache.load(changed, 3))
+
+        entry = cache.directory / cache.fingerprint(inputs)
+
+        with (entry / "times.npy").open("ab") as stream:
+            stream.write(b"corruption")
+
+        with self.assertRaises(ValueError):
+            cache.load(inputs, 3)
+
     def test_continuous_completeness_curves(self):
         """Check inclusive knots, monotonicity, normalization and derivatives."""
         curves = LIFECompleteness._fit_detection_curves(self.times, 4 * 3600, 8)
