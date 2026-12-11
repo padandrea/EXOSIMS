@@ -57,6 +57,29 @@ class TestLIFETargetList(unittest.TestCase):
             "bandpass": lambda wavelength: np.ones(wavelength.size),
         }
 
+    def test_target_dependent_baseline(self):
+        tl = self.make_list()
+        self.assertIsNone(tl.life_nulling_baseline_for_target(0))
+        tl._life_target_baseline_config = {
+            "nulling_baseline": 14.5, "baseline_ratio": 6.0,
+            "nulling_baseline_range": (10.0, 100.0),
+            "imaging_baseline_range": None,
+        }
+        tl.dist[:2] = 20 * u.pc
+        b0 = tl.life_nulling_baseline_for_target(0).to_value(u.m)
+        b1 = tl.life_nulling_baseline_for_target(1).to_value(u.m)
+        b2 = tl.life_nulling_baseline_for_target(2).to_value(u.m)
+        self.assertAlmostEqual(b0 / b1, 2.0)
+        self.assertGreater(b2, b0)
+        self.assertTrue(10 <= b0 <= 100)
+        tl.dist[2] = 1000 * u.pc
+        self.assertEqual(tl.life_nulling_baseline_for_target(2), 100 * u.m)
+        tl.dist[0] = 0.1 * u.pc
+        self.assertEqual(tl.life_nulling_baseline_for_target(0), 10 * u.m)
+        tl._life_target_baseline_config["imaging_baseline_range"] = (120, 300)
+        self.assertEqual(tl.life_nulling_baseline_for_target(0), 20 * u.m)
+        self.assertEqual(tl.life_nulling_baseline_for_target(2), 50 * u.m)
+
     def test_independent_reference_context(self):
         """Use explicit mission geometry without an Observatory instance."""
         tl = self.make_list()
@@ -126,6 +149,38 @@ class TestLIFETargetList(unittest.TestCase):
             expected_latitude.to_value(u.deg),
         )
 
+        tl._life_target_baseline_config = {
+            "nulling_baseline": 20.0, "baseline_ratio": 6.0,
+            "nulling_baseline_range": (10.0, 100.0),
+            "imaging_baseline_range": None,
+        }
+        adaptive = tl.make_life_reference_context(
+            LIFEObservatory,
+            nulling_baseline=20.0 * u.m,
+            baseline_ratio=6.0,
+            nulling_baseline_range=(10.0, 100.0),
+            imaging_baseline_range=None,
+            rotation_angles=angles,
+            temperature=288.0 * u.K,
+            position_angle=0.0 * u.deg,
+            nEZ=3.0,
+            local_zodi_longitude=135.0 * u.deg,
+            detector_pixels_per_output=3.0,
+            sky_positions=None,
+            pixel_solid_angles=None,
+            baseline_policy="lifesim_ms_hz",
+        )
+        for i in range(tl.nStars):
+            expected = LIFEObservatory.calculate_collector_positions(
+                angles,
+                nulling_baseline=tl.life_nulling_baseline_for_target(i),
+                baseline_ratio=6.0,
+                nulling_baseline_range=(10.0, 100.0),
+                imaging_baseline_range=None,
+            )
+            context = adaptive(tl, i, None, None, mode, None)
+            np.testing.assert_allclose(context["collector_positions"].to_value(u.m),
+                                       expected.to_value(u.m))
         # Conventional scalar exozodi inputs must not alter
         # the explicitly configured reference dust level.
         legacy_JEZ = 100.0 * u.photon / (u.s * u.m**2 * u.arcsec**2)

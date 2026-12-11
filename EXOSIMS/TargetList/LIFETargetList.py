@@ -184,6 +184,7 @@ class LIFETargetList(TargetList):
 
         config = specs.get("life_reference_observation")
         self._outspec["life_reference_observation"] = config
+        self._life_target_baseline_config = None
 
         if config is None:
             return
@@ -204,6 +205,7 @@ class LIFETargetList(TargetList):
             "rotation_fractions",
             "sky_positions_rad",
             "pixel_solid_angles_sr",
+            "baseline_policy",
         }
 
         missing = required - config.keys()
@@ -253,8 +255,17 @@ class LIFETargetList(TargetList):
         if (sky_positions is None) != (pixel_solid_angles is None):
             raise ValueError("Specify both sky positions and pixel solid angles.")
 
+        baseline_policy = config.get("baseline_policy", "fixed")
+        if baseline_policy not in ("fixed", "lifesim_ms_hz"):
+            raise ValueError("Unknown LIFE baseline policy.")
+        if baseline_policy == "lifesim_ms_hz":
+            self._life_target_baseline_config = {
+                key: specs[key] for key in geometry_keys
+            }
+
         self.life_reference_context = self.make_life_reference_context(
             observatory_class,
+            baseline_policy=baseline_policy,
             **{key: specs[key] for key in geometry_keys},
             rotation_angles=u.Quantity(config["rotation_angles_deg"], u.deg),
             temperature=temperature * u.K,
@@ -457,6 +468,51 @@ class LIFETargetList(TargetList):
 
         return self.star_fluxes[mode["hex"]][sInds]
 
+    def life_nulling_baseline_for_target(self, sInd):
+        """Return the LIFEsim MS-HZ nulling baseline, or None in fixed mode.
+
+        Use only known stellar properties, not the simulated planet positions.
+        HZ coefficients and the luminosity convention follow LIFEsim's
+        single_habitable_zone('MS'); modulation factor and reference wavelength
+        follow its adjust_bl_to_hz search prescription.
+        """
+        cfg = getattr(self, "_life_target_baseline_config", None)
+        if cfg is None:
+            return None
+        temperature = float(self.Teff[sInd].to_value(u.K))
+        radius = float(self.radius[sInd].to_value(u.Rsun))
+        distance = float(self.dist[sInd].to_value(u.pc))
+        if not np.all(np.isfinite([temperature, radius, distance])) or min(
+            temperature, radius, distance
+        ) <= 0:
+            raise ValueError("Invalid stellar inputs for LIFE HZ baseline.")
+        dt = temperature - 5780.0
+        flux_inner = np.polynomial.polynomial.polyval(
+            dt, [1.7665, 1.3351e-4, 3.1515e-9, -3.3488e-12]
+        )
+        flux_outer = np.polynomial.polynomial.polyval(
+            dt, [0.3240, 5.3221e-5, 1.4288e-9, -1.1049e-12]
+        )
+        if not (np.isfinite(flux_inner) and np.isfinite(flux_outer)
+                and flux_inner > flux_outer > 0):
+            raise ValueError("Invalid MS habitable-zone flux limits.")
+        luminosity = radius**2 * (temperature / 5780.0)**4
+        hz_center_au = 0.5 * (np.sqrt(luminosity / flux_inner)
+                              + np.sqrt(luminosity / flux_outer))
+        theta = (hz_center_au / distance * u.arcsec).to_value(u.rad)
+        raw = 0.589645 * 15e-6 / theta
+        low, high = 0.0, np.inf
+        ratio = float(cfg["baseline_ratio"])
+        for key, factor in (("nulling_baseline_range", 1.0),
+                            ("imaging_baseline_range", ratio)):
+            bounds = cfg[key]
+            if bounds is not None:
+                b = u.Quantity(bounds, u.m).to_value(u.m) / factor
+                low, high = max(low, b[0]), min(high, b[1])
+        if not (0 <= low <= high) or high <= 0:
+            raise ValueError("Incompatible LIFE baseline limits.")
+        return float(np.clip(raw, low, high)) * u.m
+
     @staticmethod
     def make_life_reference_context(
         observatory_class,
@@ -474,6 +530,7 @@ class LIFETargetList(TargetList):
         sky_positions,
         pixel_solid_angles,
         rotation_fractions=None,
+        baseline_policy="fixed",
     ):
         """Create reference observation conditions without observatory state.
 
@@ -517,6 +574,8 @@ class LIFETargetList(TargetList):
             They do not replace actual simulated planetary properties
             or mission-time observing conditions.
         """
+        if baseline_policy not in ("fixed", "lifesim_ms_hz"):
+            raise ValueError("Unknown LIFE baseline policy.")
         collector_positions = observatory_class.calculate_collector_positions(
             rotation_angles,
             nulling_baseline=nulling_baseline,
@@ -562,11 +621,24 @@ class LIFETargetList(TargetList):
 
             ecliptic = TL.coords[sInd].transform_to(BarycentricMeanEcliptic())
 
+            positions = collector_positions
+            if baseline_policy == "lifesim_ms_hz":
+                selected = TL.life_nulling_baseline_for_target(sInd)
+                if selected is None:
+                    raise RuntimeError("Target-dependent baseline is not configured.")
+                positions = observatory_class.calculate_collector_positions(
+                    rotation_angles,
+                    nulling_baseline=selected,
+                    baseline_ratio=baseline_ratio,
+                    nulling_baseline_range=nulling_baseline_range,
+                    imaging_baseline_range=imaging_baseline_range,
+                )
+
             return {
                 "temperature": temperature,
                 "position_angle": position_angle,
                 "nEZ": nEZ,
-                "collector_positions": collector_positions.copy(),
+                "collector_positions": positions.copy(),
                 "sky_positions": sky_positions,
                 "pixel_solid_angles": pixel_solid_angles,
                 "local_zodi_longitude": local_zodi_longitude,

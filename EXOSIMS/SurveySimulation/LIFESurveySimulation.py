@@ -2002,6 +2002,13 @@ class LIFESurveySimulation(SurveySimulation):
             TL.dist[sInd],
         )[0].to(u.photon / (u.s * u.m**2 * u.um))
 
+        # Explicit caller baselines retain precedence. Otherwise use the
+        # same opt-in target baseline as the completeness/reference provider.
+        if nulling_baseline is None and isinstance(
+            getattr(TL, "_life_target_baseline_config", None), dict
+        ):
+            nulling_baseline = TL.life_nulling_baseline_for_target(sInd)
+
         result = self.get_life_detection_metrics(
             sInd=sInd,
             wavelengths=wavelengths,

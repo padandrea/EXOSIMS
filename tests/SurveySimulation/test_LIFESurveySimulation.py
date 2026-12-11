@@ -3316,6 +3316,26 @@ class TestLIFESurveySimulation(unittest.TestCase):
             atol=0,
         )
 
+        TL._life_target_baseline_config = {
+            "nulling_baseline": 14.5,
+            "baseline_ratio": 6.0,
+            "nulling_baseline_range": (10.0, 100.0),
+            "imaging_baseline_range": None,
+        }
+        selected = TL.life_nulling_baseline_for_target(0)
+        manual = survey.get_life_detection_metrics(
+            **dict(reference_inputs, nulling_baseline=selected)
+        )
+        adaptive = survey.get_life_target_detection_metrics(
+            **dict(automatic_inputs, nulling_baseline=None)
+        )
+        np.testing.assert_allclose(adaptive["snr"], manual["snr"], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(
+            adaptive["required_integration_time"].to_value(u.s),
+            manual["required_integration_time"].to_value(u.s), rtol=1e-12, atol=0
+        )
+        TL._life_target_baseline_config = None
+
         # Reject invalid target indices.
         for invalid_index in (-1, 2):
             invalid_inputs = dict(
