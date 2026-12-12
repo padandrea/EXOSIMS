@@ -777,3 +777,51 @@ def test_ordered_window_caps_saturated_boundary_roundoff():
 
     assert caps[0] >= candidate[0]
     assert caps[1] == pytest.approx(exposure)
+
+
+def test_saturated_probability_secondary_acceptance():
+    from EXOSIMS.util.LIFEScheduling import (
+        accept_saturated_probability_secondary,
+        exact_window_score,
+    )
+
+    matrices = [
+        np.array([[1., np.inf], [1., np.inf]]),
+        np.array([[1., 2.], [np.inf, np.inf]]),
+        np.array([[np.inf, np.inf], [1., 2.]]),
+        np.array([[1., 1.], [1., 1.]]),
+    ]
+
+    thresholds = np.stack([
+        m.min(axis=1) for m in matrices
+    ])
+
+    primary = np.array([1., 0., 0., 0.])
+    improved = np.array([0., 0., 0., 1.])
+    equal = primary.copy()
+    lower_p = np.array([0., 2., 0., 0.])
+    unsaturated = np.array([0., 1., 0., 0.])
+
+    assert exact_window_score(
+        primary, matrices, "P", thresholds
+    ) == (1.0, 1.0)
+
+    assert exact_window_score(
+        improved, matrices, "P", thresholds
+    ) == (1.0, 2.0)
+
+    assert accept_saturated_probability_secondary(
+        primary, improved, matrices, thresholds
+    )
+
+    assert not accept_saturated_probability_secondary(
+        primary, equal, matrices, thresholds
+    )
+
+    assert not accept_saturated_probability_secondary(
+        primary, lower_p, matrices, thresholds
+    )
+
+    assert not accept_saturated_probability_secondary(
+        unsaturated, improved, matrices, thresholds
+    )

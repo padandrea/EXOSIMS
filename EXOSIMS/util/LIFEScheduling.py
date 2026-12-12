@@ -519,6 +519,19 @@ def exact_window_score(t, matrices, objective, thresholds=None):
     return (exact_joint_probability(t, thresholds), e) if objective == "P" else (e,)
 
 
+def accept_saturated_probability_secondary(
+    primary, candidate, matrices, thresholds
+):
+    """Accept a secondary E allocation only after exact P saturation."""
+    p0, e0 = exact_window_score(
+        primary, matrices, "P", thresholds
+    )
+    p1, e1 = exact_window_score(
+        candidate, matrices, "P", thresholds
+    )
+    return bool(p0 == 1.0 and p1 >= p0 and e1 > e0)
+
+
 def repair_window_seed(t, matrices, windows, budget, overhead, multiplier,
                        cutoff, objective, thresholds=None):
     """Clip individual exposures and sacrifice inefficient selected targets.
@@ -2412,14 +2425,71 @@ def configure_life_chronological_policy(
                                            windows, budget, overhead, multiplier)
             else:
                 wc = (windows, matrices, budget, overhead, multiplier, config["cutoff"])
-                seed = initialize_life_slsqp(self, budget*u.day, mode, n_bins=n_bins,
-                    objective=objective, thresholds=thresholds, window_config=wc).to_value(u.day)
-                seed, order = repair_window_seed(seed, matrices, windows, budget,
-                    overhead, multiplier, config["cutoff"], objective, thresholds)
-                allocation, visits, records = refine_windowed_slsqp(seed, order, matrices,
-                    [f["expected_detections"][0] for f in fits], windows, budget,
-                    overhead, multiplier, config["cutoff"], objective, thresholds)
+                def solve_windowed(kind):
+                    local_thresholds = thresholds if kind == "P" else None
+                    seed = initialize_life_slsqp(
+                        self, budget*u.day, mode, n_bins=n_bins,
+                        objective=kind, thresholds=local_thresholds,
+                        window_config=wc,
+                    ).to_value(u.day)
+                    seed, order = repair_window_seed(
+                        seed, matrices, windows, budget,
+                        overhead, multiplier, config["cutoff"],
+                        kind, local_thresholds,
+                    )
+                    return refine_windowed_slsqp(
+                        seed, order, matrices,
+                        [f["expected_detections"][0] for f in fits],
+                        windows, budget, overhead, multiplier,
+                        config["cutoff"], kind, local_thresholds,
+                    )
+
+                allocation, visits, records = solve_windowed(objective)
                 config["windowed_slsqp_diagnostics"] = records
+
+                if objective == "P":
+                    primary_score = exact_window_score(
+                        allocation, matrices, "P", thresholds
+                    )
+
+                    if primary_score[0] == 1.0:
+                        # The probability optimum is already attained.
+                        # Reopen the full target catalog using native E
+                        # initialization and refinement, not aHGS.
+                        primary_init = self._life_slsqp_initialization
+                        primary_bilp = self._life_bilp_diagnostics
+
+                        try:
+                            candidate, candidate_visits, secondary_records = (
+                                solve_windowed("E")
+                            )
+                            secondary_init = self._life_slsqp_initialization
+                        finally:
+                            self._life_slsqp_initialization = primary_init
+                            self._life_bilp_diagnostics = primary_bilp
+
+                        candidate_score = exact_window_score(
+                            candidate, matrices, "P", thresholds
+                        )
+
+                        accepted = (
+                            candidate_visits is not None
+                            and accept_saturated_probability_secondary(
+                                allocation, candidate, matrices, thresholds
+                            )
+                        )
+
+                        config["windowed_slsqp_secondary"] = {
+                            "primary_score": primary_score,
+                            "candidate_score": candidate_score,
+                            "accepted": accepted,
+                            "initialization": secondary_init,
+                            "refinement": secondary_records,
+                        }
+
+                        if accepted:
+                            allocation = candidate
+                            visits = candidate_visits
             if visits is None:
                 raise RuntimeError("Windowed allocation has no schedule witness.")
         config["windowed_visits"] = visits
