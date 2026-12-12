@@ -2549,6 +2549,63 @@ def configure_life_chronological_policy(
                 n_bins=n_bins,
             ).to_value(u.day)
 
+            matrices = config["planning_matrices"]
+            primary_score = exact_window_score(
+                allocation, matrices, "P", thresholds
+            )
+
+            if primary_score[0] == 1.0:
+                diagnostic_names = (
+                    "_life_slsqp_initialization",
+                    "_life_bilp_diagnostics",
+                    "_life_slsqp_optimization",
+                    "_life_slsqp_secondary_optimization",
+                )
+
+                missing = object()
+                primary_diagnostics = {
+                    name: getattr(self, name, missing)
+                    for name in diagnostic_names
+                }
+
+                try:
+                    candidate = self.optimize_life_expected_yield(
+                        budget * u.day,
+                        mode,
+                        n_bins=n_bins,
+                    ).to_value(u.day)
+
+                    secondary_diagnostics = {
+                        name: getattr(self, name, None)
+                        for name in diagnostic_names
+                    }
+
+                finally:
+                    for name, value in primary_diagnostics.items():
+                        if value is missing:
+                            if hasattr(self, name):
+                                delattr(self, name)
+                        else:
+                            setattr(self, name, value)
+
+                candidate_score = exact_window_score(
+                    candidate, matrices, "P", thresholds
+                )
+
+                accepted = accept_saturated_probability_secondary(
+                    allocation, candidate, matrices, thresholds
+                )
+
+                config["slsqp_full_catalog_secondary"] = {
+                    "primary_score": primary_score,
+                    "candidate_score": candidate_score,
+                    "accepted": accepted,
+                    "diagnostics": secondary_diagnostics,
+                }
+
+                if accepted:
+                    allocation = candidate
+
     else:
         upper = min(
             config["cutoff"],
