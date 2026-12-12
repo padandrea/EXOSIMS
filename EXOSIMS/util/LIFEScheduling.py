@@ -491,11 +491,19 @@ def ordered_window_caps(t, order, windows, budget, overhead, multiplier, cutoff)
         i = order[p]
         w = windows[i]
         starts = np.minimum(w[:, 1], suffix[p + 1]) - multiplier * t[i]
-        valid = starts >= np.maximum(w[:, 0], overhead)
+        earliest = np.maximum(w[:, 0], overhead)
+        # Backward subtraction can differ from the feasible forward
+        # witness by a few floating-point ULPs at saturated boundaries.
+        tolerance = 16 * np.finfo(float).eps * max(1.0, budget)
+        valid = starts >= earliest - tolerance
         if not np.any(valid):
-            # Roundoff at a saturated boundary: do not claim extra capacity.
-            return t.copy()
-        suffix[p] = np.max(starts[valid]) - overhead
+            raise RuntimeError(
+                "Backward window capacity contradicts feasible witness."
+            )
+        suffix[p] = max(
+            visits[p].departure,
+            float(np.max(starts[valid])) - overhead,
+        )
     caps = t.copy()
     for p, i in enumerate(order):
         w = windows[i]

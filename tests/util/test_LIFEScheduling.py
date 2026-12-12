@@ -734,3 +734,46 @@ def test_windowed_ayo_empty_windows():
                       2.,0.,1.,windows=[np.empty((0,2))])
     np.testing.assert_array_equal(a,[0.])
     assert v == ()
+
+
+def test_ordered_window_caps_saturated_boundary_roundoff():
+    from EXOSIMS.util.LIFEScheduling import (
+        ordered_window_caps,
+        pack_window_order,
+    )
+
+    overhead = 0.3
+    multiplier = 1.5
+    budget = 10.0
+
+    start = 4.292989599556912
+    exposure = 3.4898664650062257
+    end = start + multiplier * exposure
+
+    windows = [
+        np.array([[0.0, 4.0]]),
+        np.array([[start, end]]),
+    ]
+
+    t = np.array([1.0, exposure])
+    order = [0, 1]
+
+    assert pack_window_order(
+        t, order, windows, budget, overhead, multiplier
+    ) is not None
+
+    caps = ordered_window_caps(
+        t, order, windows, budget,
+        overhead, multiplier, cutoff=10.0
+    )
+
+    candidate = t.copy()
+    candidate[0] = 2.0
+
+    assert pack_window_order(
+        candidate, order, windows,
+        budget, overhead, multiplier
+    ) is not None
+
+    assert caps[0] >= candidate[0]
+    assert caps[1] == pytest.approx(exposure)
