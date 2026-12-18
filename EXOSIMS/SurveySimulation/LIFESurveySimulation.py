@@ -1,5 +1,9 @@
 """Survey simulation interface for the LIFE nulling interferometer."""
 
+from copy import deepcopy
+import json
+from pathlib import Path
+
 import astropy.units as u
 import numpy as np
 from astropy.coordinates import BarycentricMeanEcliptic
@@ -55,6 +59,81 @@ class LIFESurveySimulation(SurveySimulation):
         **specs (dict):
             Configuration passed to the inherited EXOSIMS module.
     """
+
+    def __init__(
+        self,
+        scriptfile=None,
+        ntFlux=1,
+        nVisitsMax=5,
+        charMargin=0.15,
+        dt_max=1.0,
+        record_counts_path=None,
+        revisit_wait=None,
+        nokoMap=False,
+        nofZ=False,
+        cachedir=None,
+        defaultAddExoplanetObsTime=True,
+        find_known_RV=False,
+        include_known_RV=None,
+        make_debug_bird_plots=False,
+        debug_plot_path=None,
+        LIFE_local_zodi_planning="static",
+        life_temporal_cache_dir=None,
+        life_temporal_cache_config_hash=None,
+        **specs,
+    ):
+        """Initialize LIFE and preserve the existing positional constructor API.
+
+        Dynamic planning is opt-in via the MissionSim JSON input. A cache
+        directory and its expected fingerprint are required. Native execution
+        physics does not depend on this setting.
+        """
+        parent_args = dict(
+            ntFlux=ntFlux, nVisitsMax=nVisitsMax, charMargin=charMargin,
+            dt_max=dt_max, record_counts_path=record_counts_path,
+            revisit_wait=revisit_wait, nokoMap=nokoMap, nofZ=nofZ,
+            cachedir=cachedir, defaultAddExoplanetObsTime=defaultAddExoplanetObsTime,
+            find_known_RV=find_known_RV, include_known_RV=include_known_RV,
+            make_debug_bird_plots=make_debug_bird_plots,
+            debug_plot_path=debug_plot_path,
+        )
+        # MissionSim expands JSON into kwargs before constructing this class.
+        # Reject a direct SurveySimulation scriptfile dynamic request rather
+        # than silently ignoring the selector hidden inside the parent parser.
+        if scriptfile is not None:
+            path = Path(scriptfile)
+            if path.suffix.lower() == ".json":
+                direct = json.loads(path.read_text())
+            elif path.suffix.lower() in (".yaml", ".yml"):
+                import yaml
+                direct = yaml.safe_load(path.read_text())
+            else:
+                direct = {}
+            direct_mode = direct.get("LIFE_local_zodi_planning", LIFE_local_zodi_planning)
+            if direct_mode != "static" or LIFE_local_zodi_planning != "static":
+                raise ValueError("For dynamic JSON planning construct MissionSim, not SurveySimulation directly.")
+
+        self.LIFE_local_zodi_planning = scheduling.validate_life_planning_mode(
+            LIFE_local_zodi_planning, life_temporal_cache_dir,
+            life_temporal_cache_config_hash,
+        )
+        self.life_temporal_cache_dir = (
+            None if life_temporal_cache_dir is None else str(life_temporal_cache_dir)
+        )
+        self.life_temporal_cache_config_hash = life_temporal_cache_config_hash
+        self._life_temporal_input_specs = None
+        if self.LIFE_local_zodi_planning == "dynamic":
+            # Capture inputs before the inherited constructor mutates specs.
+            self._life_temporal_input_specs = deepcopy({
+                **{k: value for k, value in specs.items() if k != "logger"},
+                **parent_args,
+            })
+        super().__init__(scriptfile=scriptfile, **parent_args, **specs)
+        self._outspec.update(
+            LIFE_local_zodi_planning=self.LIFE_local_zodi_planning,
+            life_temporal_cache_dir=self.life_temporal_cache_dir,
+            life_temporal_cache_config_hash=self.life_temporal_cache_config_hash,
+        )
 
     def reset_sim(self, genNewPlanets=True, rewindPlanets=True, seed=None):
         """Reset a LIFE mission using fixed P-Pop realizations.
@@ -317,6 +396,11 @@ class LIFESurveySimulation(SurveySimulation):
             terminates when no further feasible observations remain or
             mission resources are exhausted.
         """
+        if getattr(self, "LIFE_local_zodi_planning", "static") == "dynamic":
+            config = getattr(self, "_life_scheduling_config", None)
+            if config is None or "temporal_counts" not in config:
+                raise RuntimeError("Configure temporal MGG before running this mission.")
+
         OS = self.OpticalSystem
         TL = self.TargetList
         SU = self.SimulatedUniverse
@@ -794,8 +878,19 @@ class LIFESurveySimulation(SurveySimulation):
         objective="E",
         recover_unused_time=False,
         _temporal_mgg=None,
+        temporal_progress=None,
     ):
         """Configure MGG, AYO, SLSQP or LinearJ for objective E or P."""
+        if getattr(self, "LIFE_local_zodi_planning", "static") == "dynamic":
+            if policy != "mgg" or recover_unused_time:
+                raise NotImplementedError("Dynamic local-zodi planning currently supports only MGG.")
+            if _temporal_mgg is None:
+                _temporal_mgg = scheduling._load_temporal_planning(
+                    self, self._life_temporal_input_specs,
+                    self.life_temporal_cache_dir,
+                    expected_config_hash=self.life_temporal_cache_config_hash,
+                    progress=temporal_progress,
+                )
         return scheduling.configure_life_chronological_policy(
             self,
             policy=policy,

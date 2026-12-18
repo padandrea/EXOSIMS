@@ -7,8 +7,8 @@ import unittest
 
 import numpy as np
 
-from EXOSIMS.util.LIFETemporalDetectionCache import (
-    LIFETemporalDetectionCache, TemporalWindow, file_sha256,
+from EXOSIMS.util.LIFEDetectionCache import (
+    LIFEDetectionCache, LIFETemporalDetectionCache, TemporalWindow, file_sha256,
 )
 
 
@@ -126,3 +126,18 @@ class TestTemporalCache(unittest.TestCase):
         cache = LIFETemporalDetectionCache(self.root, expected_config_hash=self.fp)
         with self.assertRaises(ValueError):
             cache.load(9)
+
+
+class TestStaticDetectionCache(unittest.TestCase):
+    def test_static_roundtrip_and_corruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = LIFEDetectionCache(directory)
+            inputs = {"example": "static"}
+            matrix = np.array([[1., np.inf], [2., 3.]])
+            self.assertIsNone(cache.load(inputs, 2))
+            result = cache.store(inputs, matrix, 2)
+            np.testing.assert_array_equal(result, matrix)
+            self.assertFalse(result.flags.writeable)
+            np.testing.assert_array_equal(cache.load(inputs, 2), matrix)
+            with self.assertRaises(ValueError):
+                cache.store(inputs, matrix * 2, 2)
