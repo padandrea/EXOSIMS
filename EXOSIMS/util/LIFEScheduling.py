@@ -3035,138 +3035,277 @@ def intersect_windows(native, temporal):
 
 def allocate_temporal_mgg(stars, windows, budget, *, snr, objective="E",
                           overhead=0., multiplier=1., cutoff=np.inf,
-                          max_options=512, progress=None):
-    """One visit per star; accepted starts never shift.
+                          max_options=512, progress=None, max_seconds=None,
+                          constant_reference_matrices=None):
+    """Flexible chronological MGG with exact epoch-dependent mission scoring.
 
-    Greedy discrete threshold increments. For each unvisited star and
-    intersected window, consider the free gap of greatest science capacity
-    (earliest on ties). Existing reservations can extend into their following
-    gap. Optimize E or newly covered aligned universes; E fallback for P
-    only when no positive P gain remains among considered candidates.
+    As in allocate_windowed_greedy, choose the maximum-capacity insertion
+    slot for each target (existing visits keep their relative order), and
+    repack every candidate at the earliest feasible epochs. Unlike static
+    MGG, thresholds depend on the candidate start, and the full schedule's
+    reward can increase or decrease when downstream visits move.
+
+    Every reachable threshold increment in that slot is evaluated, across
+    all its feasible windows. No shortlist, time discretization of the
+    allocator, or assumed independent universe probabilities is used.
+    This remains an insertion heuristic, not a global order optimizer.
+    max_seconds is an optional fail-closed profiling deadline, not a
+    successful partial-plan return.
+
+    constant_reference_matrices permits an independent parity audit using
+    exact reference times (days, before the native 1e-10 day margin).
+    Every supplied matrix must match the constant cache rates and padding.
+    It is not used by normal dynamic dispatch.
     """
+    started = perf_counter()
     n = len(stars)
     if (not n or len(windows) != n or objective not in ("E", "P")
             or not np.isfinite(budget) or budget < 0
             or not np.isfinite(overhead) or overhead < 0
             or not np.isfinite(multiplier) or multiplier < 1
             or np.isnan(cutoff) or cutoff <= 0 or not np.isfinite(snr) or snr <= 0
-            or not isinstance(max_options, int) or max_options < 1):
+            or not isinstance(max_options, int) or max_options < 1
+            or (max_seconds is not None and
+                (not np.isfinite(max_seconds) or max_seconds <= 0))):
         raise ValueError("Invalid temporal MGG configuration.")
     ids = stars[0].universe_ids
     if (len(ids) == 0 or any(not np.array_equal(s.universe_ids, ids) for s in stars)
             or len({s.ppop_star_id for s in stars}) != n):
         raise ValueError("Unaligned planning universes or duplicate stellar IDs.")
-    intervals = [intersect_windows(w, s.windows) for w, s in zip(windows, stars)]
+    intervals = []
+    for w, s in zip(windows, stars):
+        w = np.asarray(w, dtype=float).reshape(-1, 2)
+        if (not np.all(np.isfinite(w)) or np.any(w[:, 0] < 0)
+                or np.any(w[:, 1] <= w[:, 0])
+                or np.any(w[1:, 0] < w[:-1, 1])):
+            raise ValueError("Visibility windows must be sorted and disjoint.")
+        intervals.append(intersect_windows(w, s.windows))
+
+    # Constant-rate audit input is used only for candidate thresholds,
+    # preserving the original floating-point tie and threshold convention.
+    # Forward integrated SNR remains the authority for every candidate score.
+    reference_options = None
+    if constant_reference_matrices is not None:
+        if len(constant_reference_matrices) != n:
+            raise ValueError("Reference matrix count mismatch.")
+        reference_options = []
+        for s, m in zip(stars, constant_reference_matrices):
+            m = np.asarray(m, dtype=float)
+            if (m.ndim != 2 or m.shape[0] != len(ids)
+                    or np.any(np.isnan(m) | (m <= 0))
+                    or m.shape[1] < np.max(np.diff(s.offsets), initial=0)):
+                raise ValueError("Invalid constant reference matrix.")
+            padding = np.arange(m.shape[1])[None, :] >= np.diff(s.offsets)[:, None]
+            if np.any(~np.isposinf(m[padding])):
+                raise ValueError("Nonempty reference padding.")
+            t = m[s.owner_ids, s.planet_slots]
+            rate = np.divide(snr**2, t * 86400, out=np.zeros_like(t),
+                             where=np.isfinite(t))
+            if any(not np.allclose(w.rates, rate[None, :], rtol=2e-14, atol=0)
+                   for w in s.windows):
+                raise ValueError("Reference matrices do not match constant rates.")
+            reference_options.append(np.unique(t[np.isfinite(t)] + 1e-10))
+
     allocation = np.zeros(n)
-    covered = np.zeros(len(ids), dtype=bool)
-    reservations = {}
-    option_cache = OrderedDict()
-    increments = 0
+    counts = np.zeros((n, len(ids)), dtype=np.int64)
+    total = np.zeros(len(ids), dtype=np.int64)
+    order, visits = [], ()
+    current_visits = {}
+    option_cache, count_cache = OrderedDict(), OrderedDict()
+    increments = candidates = moved = inversions = integrations = 0
+    cache_hits = option_hits = repacks = 0
+    pack_seconds = inversion_seconds = integration_seconds = scoring_seconds = 0.
+    trace = []
+
+    def deadline():
+        if max_seconds is not None and perf_counter() - started >= max_seconds:
+            error = TimeoutError(
+                f"Temporal MGG profiling deadline: {increments} accepted increments, "
+                f"{candidates} candidates, {integrations} integrations; no plan returned."
+            )
+            error.diagnostics = diagnostics()
+            raise error
+
+    def diagnostics():
+        return dict(
+            heuristic="flexible_max_capacity_slot_exact_epoch_score",
+            increments=increments, candidate_evaluations=candidates,
+            repack_calls=repacks, shifted_visit_evaluations=moved,
+            threshold_inversions=inversions, threshold_cache_hits=option_hits,
+            forward_integrations=integrations, forward_cache_hits=cache_hits,
+            repack_seconds=pack_seconds, inversion_seconds=inversion_seconds,
+            integration_seconds=integration_seconds, scoring_seconds=scoring_seconds,
+            elapsed_seconds=perf_counter()-started,
+            planned_E=float(total.sum()/len(ids)),
+            planned_P=float(np.mean(total > 0)), accepted_trace=trace.copy(),
+        )
 
     def options(i, start):
-        key = (i, start)
-        if key not in option_cache:
-            star = stars[i]
-            # Positive margin prevents a threshold hit being lost to rounding
-            # in the independently integrated SNR.
-            t = star.detection_times(start, snr, cutoff)
-            t = np.where(np.isfinite(t), t + 1e-10, np.inf)
-            first = star.first_detection_times(t)
-            times, counts = np.unique(t[np.isfinite(t)], return_counts=True)
-            option_cache[key] = times, np.cumsum(counts), first, t
-            if len(option_cache) > max_options:
-                option_cache.popitem(last=False)
-        else:
+        nonlocal inversions, option_hits, inversion_seconds
+        if reference_options is not None:
+            return reference_options[i]
+        key = (int(i), float(start))
+        if key in option_cache:
+            option_hits += 1
             option_cache.move_to_end(key)
-        return option_cache[key]
+            return option_cache[key]
+        tick = perf_counter()
+        t = stars[i].detection_times(start, snr, cutoff)
+        times = np.unique(t[np.isfinite(t)] + 1e-10)
+        inversion_seconds += perf_counter()-tick
+        inversions += 1
+        option_cache[key] = times
+        if len(option_cache) > max_options:
+            option_cache.popitem(last=False)
+        return times
 
-    def placements(i, visits):
-        if i in reservations:
-            v = reservations[i]
-            pos = next(j for j, other in enumerate(visits) if other.star == i)
-            right = visits[pos + 1].departure if pos + 1 < len(visits) else budget
-            for a, b in intervals[i]:
-                if a <= v.start <= b:
-                    yield v.start, min(cutoff, (min(right, b, budget) - v.start) / multiplier)
-            return
-        left = np.array([0.] + [v.end for v in visits])
-        right = np.array([v.departure for v in visits] + [budget])
-        for a, b in intervals[i]:
-            starts = np.maximum(left + overhead, a)
-            caps = (np.minimum(right, min(b, budget)) - starts) / multiplier
-            j = int(np.argmax(caps))
-            if caps[j] > 0:
-                yield float(starts[j]), min(cutoff, float(caps[j]))
+    def forward(v):
+        nonlocal integrations, cache_hits, integration_seconds
+        key = (v.star, v.start, v.exposure)
+        if key in count_cache:
+            cache_hits += 1
+            count_cache.move_to_end(key)
+            return count_cache[key]
+        tick = perf_counter()
+        value = stars[v.star].counts(v.start, v.exposure, snr)
+        integration_seconds += perf_counter()-tick
+        integrations += 1
+        count_cache[key] = value
+        if len(count_cache) > max_options:
+            count_cache.popitem(last=False)
+        return value
 
     while True:
-        visits = sorted(reservations.values(), key=lambda v: v.departure)
+        deadline()
+        prefix = np.r_[0., [v.end for v in visits]]
+        suffix = np.empty(len(order) + 1)
+        suffix[-1] = budget
+        for pos in range(len(order)-1, -1, -1):
+            i = order[pos]
+            w = intervals[i]
+            starts = np.minimum(w[:, 1], suffix[pos+1])-multiplier*allocation[i]
+            valid = np.flatnonzero(starts >= np.maximum(w[:, 0], overhead))
+            if not valid.size:
+                # Forward witness is authoritative at saturated roundoff.
+                tol = 16*np.finfo(float).eps*max(1., budget)
+                valid = np.flatnonzero(starts >= np.maximum(w[:, 0], overhead)-tol)
+            if not valid.size:
+                raise RuntimeError("Invalid suffix of temporal schedule witness.")
+            suffix[pos] = max(visits[pos].departure, starts[valid[-1]]-overhead)
+
+        positions = {i: pos for pos, i in enumerate(order)}
+        remaining = budget - (multiplier*np.sum(allocation)+overhead*len(order))
+        base_e, base_p = int(total.sum()), int(np.count_nonzero(total))
         best_key = best = None
         for i in sorted(range(n), key=lambda j: stars[j].ppop_star_id):
+            deadline()
+            w = intervals[i]
+            if not w.size:
+                continue
             old = allocation[i]
-            for start, cap in placements(i, visits):
-                # Guard the native charged endpoint against float roundoff.
-                cap = max(0., cap - 1e-10)
-                if cap <= old:
+            if i in positions:
+                slots = np.array([positions[i]])
+                left, right = prefix[slots], suffix[slots+1]
+            else:
+                slots = np.arange(len(order)+1)
+                left, right = prefix, suffix
+            starts = np.maximum(left[:, None]+overhead, w[None, :, 0])
+            ends = np.minimum(right[:, None], w[None, :, 1])
+            caps = (ends-starts)/multiplier
+            slot = int(np.argmax(np.max(caps, axis=1)))
+            pos = int(slots[slot])
+            new_order = order.copy()
+            if old == 0:
+                new_order.insert(pos, i)
+
+            # Thresholds in later windows matter only for exposures that
+            # the earlier feasible windows cannot hold. This is the exact
+            # earliest-start witness chosen by the original insertion rule.
+            previous_cap = 0.
+            for start, rawcap in zip(starts[slot], caps[slot]):
+                cap = min(float(rawcap), cutoff)
+                if cap <= max(old, previous_cap):
+                    previous_cap = max(previous_cap, cap)
                     continue
-                times, cumulative, first, _ = options(i, start)
-                lo = np.searchsorted(times, old, side="right")
-                hi = np.searchsorted(times, cap, side="right")
-                if hi <= lo:
-                    continue
-                ts = times[lo:hi]
-                cost = multiplier * (ts - old) + (overhead if old == 0 else 0.)
-                egain = cumulative[lo:hi] - (cumulative[lo - 1] if lo else 0)
-                if objective == "P":
-                    pgain = np.searchsorted(np.sort(first[~covered]), ts, side="right")
-                    priority = (pgain > 0).astype(int)
-                    gain = np.where(priority > 0, pgain, egain)
-                else:
-                    priority = np.ones_like(egain)
-                    gain = egain
-                rates = gain / cost
-                j = np.lexsort((ts, cost, -gain, -rates, -priority))[0]
-                key = (int(priority[j]), float(rates[j]), int(gain[j]), -float(cost[j]))
-                if best_key is None or key > best_key:
-                    best_key = key
-                    best = i, start, float(ts[j])
+                ts = options(i, float(start))
+                cost = multiplier*(ts-old)+(overhead if old == 0 else 0.)
+                eligible = ((ts > max(old, previous_cap)) & (ts <= cap)
+                            & (cost <= remaining))
+                previous_cap = max(previous_cap, cap)
+                for exposure, delta_cost in zip(ts[eligible], cost[eligible]):
+                    deadline()
+                    proposed = allocation.copy()
+                    proposed[i] = exposure
+                    tick = perf_counter()
+                    witness = pack_window_order(
+                        proposed, new_order, intervals, budget, overhead, multiplier
+                    )
+                    pack_seconds += perf_counter()-tick
+                    repacks += 1
+                    if witness is None:
+                        continue
+                    candidates += 1
+                    # Score every changed visit. An unchanged visit reuses
+                    # its entire per-universe row, not just its former mean.
+                    new_total = total.copy()
+                    changes = {}
+                    for v in witness:
+                        if current_visits.get(v.star) == v:
+                            continue
+                        if v.star != i:
+                            moved += 1
+                        new = forward(v)
+                        new_total += new - counts[v.star]
+                        changes[v.star] = new
+                    tick = perf_counter()
+                    de = int(new_total.sum())-base_e
+                    dp = int(np.count_nonzero(new_total))-base_p
+                    if objective == "E":
+                        priority, gain = 1, de
+                    elif dp > 0:
+                        priority, gain = 1, dp
+                    elif dp == 0:
+                        priority, gain = 0, de
+                    else:
+                        # Never trade away joint probability for E.
+                        priority, gain = 0, -1
+                    if gain > 0:
+                        k = (priority, float(gain/delta_cost), gain, -float(delta_cost))
+                        if best_key is None or k > best_key:
+                            best_key = k
+                            best = (proposed, new_order, witness, changes, new_total,
+                                    int(i), float(exposure), de, dp)
+                    scoring_seconds += perf_counter()-tick
         if best is None:
             break
-        i, start, exposure = best
-        v = Visit(i, start - overhead, start,
-                        start + multiplier * exposure, exposure)
-        allocation[i] = exposure
-        reservations[i] = v
-        _, _, first, _ = options(i, start)
-        covered |= first <= exposure
+        allocation, order, visits, changes, total, i, exposure, de, dp = best
+        shifted = sum(current_visits.get(v.star) is not None
+                      and current_visits[v.star].start != v.start for v in visits)
+        for j, value in changes.items():
+            counts[j] = value
+        current_visits = {v.star: v for v in visits}
         increments += 1
-        if progress is not None and increments % 25 == 0:
-            progress(increments, len(reservations), float(np.mean(covered)))
+        trace.append(dict(star=i, exposure=exposure, delta_E_count=de,
+                          delta_P_universes=dp, shifted_visits=shifted,
+                          E_count=int(total.sum()), P_universes=int(np.count_nonzero(total))))
+        if progress is not None and (increments == 1 or increments % 25 == 0):
+            progress(increments, len(visits), float(np.mean(total > 0)))
 
-    visits = tuple(sorted(reservations.values(), key=lambda v: v.departure))
-    counts = np.zeros((n, len(ids)), dtype=np.int64)
+    # Independent final forward integration and native chronological audit.
+    check = np.zeros_like(counts)
     now = 0.
     for v in visits:
-        if (v.departure < now - 1e-10 or v.end > budget + 1e-10
-                or not any(a <= v.start and v.end <= b + 1e-10
+        if (v.departure < now-1e-10 or v.end > budget+1e-10
+                or not any(a <= v.start and v.end <= b+1e-10
                            for a, b in intervals[v.star])):
             raise RuntimeError("Invalid temporal MGG schedule.")
-        counts[v.star] = stars[v.star].counts(v.start, v.exposure, snr)
-        _, _, _, thresholds = options(v.star, v.start)
-        expected = np.bincount(stars[v.star].owner_ids[thresholds <= v.exposure],
-                               minlength=len(ids))
-        if not np.array_equal(expected, counts[v.star]):
-            raise RuntimeError("Threshold inversion/forward count disagreement.")
+        check[v.star] = stars[v.star].counts(v.start, v.exposure, snr)
         now = v.end
-    actual_covered = np.any(counts > 0, axis=0)
-    if not np.array_equal(actual_covered, covered):
-        raise RuntimeError("Threshold inversion/forward coverage disagreement.")
-    diagnostics = {
-        "increments": increments,
-        "planned_E": float(counts.sum() / len(ids)),
-        "planned_P": float(np.mean(actual_covered)),
-        "heuristic": "fixed_reservations_largest_gap_per_window",
-    }
-    return allocation, visits, counts, diagnostics
+    if (len({v.star for v in visits}) != len(visits)
+            or not np.array_equal(check, counts)
+            or not np.array_equal(check.sum(axis=0), total)):
+        raise RuntimeError("Temporal MGG final forward-scoring disagreement.")
+    return allocation, visits, counts, diagnostics()
 
 
 _TEMPORAL_INPUT_KEYS = {

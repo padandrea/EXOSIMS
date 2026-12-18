@@ -1188,8 +1188,8 @@ class TestTemporalMGG(unittest.TestCase):
         windows = [[[0, 10]]] * 3
         _, ve, ce, de = allocate_temporal_mgg(stars, windows, .36, snr=1, objective="E")
         _, vp, cp, dp = allocate_temporal_mgg(stars, windows, .36, snr=1, objective="P")
-        self.assertEqual([v.star for v in ve], [0, 1])
-        self.assertEqual([v.star for v in vp], [0, 2])
+        self.assertEqual({v.star for v in ve}, {0, 1})
+        self.assertEqual({v.star for v in vp}, {0, 2})
         self.assertEqual(de["planned_P"], .5)
         self.assertEqual(dp["planned_P"], 1.)
         self.assertEqual(ce.sum(), cp.sum())
@@ -1215,13 +1215,12 @@ class TestTemporalMGG(unittest.TestCase):
         self.assertAlmostEqual(early[0].exposure, np.sqrt(2))
         self.assertAlmostEqual(late[0].exposure, np.sqrt(6.) - 2)
 
-    def test_no_revisits_and_reserved_start(self):
+    def test_no_revisits_and_chronological_feasibility(self):
         stars = [_temporal_test_star(0, [[4, 1], [4, 1]], (2., 6.)),
                  _temporal_test_star(1, [[2, 0], [2, 0]], (0., 5.))]
         _, visits, _, _ = allocate_temporal_mgg(stars, [[[2, 6]], [[0, 5]]],
                                                6., snr=1., overhead=.1)
         self.assertEqual(len({v.star for v in visits}), len(visits))
-        self.assertEqual(next(v for v in visits if v.star == 0).start, 2.)
         for a, b in zip(visits, visits[1:]):
             self.assertLessEqual(a.end, b.departure + 1e-10)
 
@@ -1325,3 +1324,99 @@ class TestLocalZodiPlanningSelector(unittest.TestCase):
         current["ntFlux"] = 2
         with self.assertRaises(ValueError):
             _validate_specs(original, current)
+
+
+class TestFlexibleTemporalMGG(unittest.TestCase):
+    @staticmethod
+    def star(sid, rates, times, owners=None, n=3):
+        rates = np.asarray(rates, float)
+        owners = np.arange(n) if owners is None else np.asarray(owners, dtype=int)
+        sizes = np.bincount(owners, minlength=n)
+        offsets = np.r_[0, np.cumsum(sizes)]
+        slots = np.arange(len(owners))-np.repeat(offsets[:-1], sizes)
+        return TemporalStar(sid, sid, str(sid), np.arange(n), offsets, owners,
+                            slots, (TemporalWindow(np.array(times), rates/86400),))
+
+    def test_constant_reference_original_parity(self):
+        # Actual generalized candidate search, not delegation to static MGG.
+        rng = np.random.default_rng(731)
+        for objective in ("E", "P"):
+            for trial in range(12):
+                matrices = [rng.uniform(.1, 2., (3, 2)) for _ in range(4)]
+                for m in matrices:
+                    m[rng.random(m.shape) < .3] = np.inf
+                windows = [np.array([[0., 4.]]), np.array([[.4, 2.7]]),
+                           np.array([[0., 3.5]]), np.array([[1., 4.]])]
+                stars = []
+                for i, m in enumerate(matrices):
+                    rates = np.divide(1., m.ravel(), out=np.zeros(6),
+                                      where=np.isfinite(m.ravel()))
+                    stars.append(self.star(i, [rates, rates], windows[i][0],
+                                           owners=[0, 0, 1, 1, 2, 2]))
+                common = dict(overhead=.17, multiplier=1.3, cutoff=2.)
+                a, va = allocate_windowed_greedy(
+                    [m+1e-10 for m in matrices], windows, 3.9,
+                    objective=objective, **common)
+                b, vb, cb, diag = allocate_temporal_mgg(
+                    stars, windows, 3.9, snr=1., objective=objective,
+                    constant_reference_matrices=matrices, **common)
+                np.testing.assert_array_equal(a, b)
+                self.assertEqual(va, vb)
+                for i, m in enumerate(matrices):
+                    np.testing.assert_array_equal(cb[i], np.count_nonzero(m<=a[i], axis=1))
+                self.assertEqual(diag["planned_E"], cb.sum()/3)
+                self.assertEqual(diag["planned_P"], np.mean(np.any(cb>0, axis=0)))
+
+    def test_repacking_loses_previous_detection_and_recomputes_joint_coverage(self):
+        a = self.star(0, [[40,0,0],[0,0,0],[0,0,0]], [0,.1,.24])
+        b = self.star(1, [[0,1/.18,1/.18]]*2, [0,.2])
+        windows = [[[0,.24]], [[0,.2]]]
+        for objective in ("E", "P"):
+            _, visits, counts, diag = allocate_temporal_mgg(
+                [a,b], windows, .24, snr=1., objective=objective)
+            self.assertEqual([v.star for v in visits], [1,0])
+            np.testing.assert_array_equal(counts, [[0,0,0],[0,1,1]])
+            trace = diag["accepted_trace"]
+            self.assertEqual(trace[0]["star"], 0)
+            self.assertEqual(trace[1]["shifted_visits"], 1)
+            self.assertEqual(trace[1]["delta_E_count"], 1)
+            self.assertEqual(trace[1]["delta_P_universes"], 1)
+            self.assertEqual(diag["planned_P"], 2/3)
+            for v in visits:
+                np.testing.assert_array_equal(counts[v.star], [a,b][v.star].counts(v.start,v.exposure,1.))
+
+    def test_probability_never_traded_for_extra_planets(self):
+        a = self.star(0, [[40,40,0],[0,0,0],[0,0,0]], [0,.1,.24])
+        b = self.star(1, [[1/.18]*3]*2, [0,.2], owners=[2,2,2])
+        windows = [[[0,.24]], [[0,.2]]]
+        _, ve, ce, _ = allocate_temporal_mgg([a,b], windows, .24, snr=1., objective="E")
+        _, vp, cp, _ = allocate_temporal_mgg([a,b], windows, .24, snr=1., objective="P")
+        self.assertEqual([v.star for v in ve], [1,0])
+        self.assertEqual(ce.sum(), 3)
+        self.assertEqual([v.star for v in vp], [0])
+        self.assertEqual(np.count_nonzero(cp.sum(axis=0)), 2)
+
+    def test_later_window_and_charged_exposure(self):
+        # No detection in the first short window; use a later one.
+        star = self.star(0, [[0,0,0],[0,0,0]], [0,.2])
+        later = TemporalWindow(np.array([1.,3.]), np.array([[4.,0.,0.]]*2)/86400)
+        from dataclasses import replace
+        star = replace(star, windows=star.windows+(later,))
+        _, visits, counts, _ = allocate_temporal_mgg(
+            [star], [[[0,.2],[1,3]]], 2., snr=1., overhead=.1, multiplier=1.5)
+        self.assertEqual(len(visits),1)
+        self.assertEqual(visits[0].start,1.)
+        self.assertLessEqual(visits[0].end,2.)
+        np.testing.assert_array_equal(counts, [[1,0,0]])
+
+    def test_deadline_has_no_successful_partial_plan(self):
+        star = self.star(0, [[4,0,0]]*2, [0.,1.])
+        with self.assertRaises(TimeoutError) as cm:
+            allocate_temporal_mgg([star], [[[0,1]]], 1., snr=1., max_seconds=1e-12)
+        self.assertIn("candidate_evaluations", cm.exception.diagnostics)
+
+    def test_invalid_parity_reference_rejected(self):
+        star = self.star(0, [[4,0,0]]*2, [0.,1.])
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            allocate_temporal_mgg([star], [[[0,1]]], 1., snr=1.,
+                                  constant_reference_matrices=[np.ones((3,1))])
