@@ -2439,8 +2439,9 @@ def configure_life_chronological_policy(
     n_bins=400,
     objective="E",
     recover_unused_time=False,
+    _temporal_mgg=None,
 ):
-    """Configure MGG-W, AYO, SLSQP-W or LinearJ for objective E or P."""
+    """Configure MGG, AYO, SLSQP or LinearJ for objective E or P."""
     if policy not in (
         "mgg",
         "ayo",
@@ -2458,13 +2459,51 @@ def configure_life_chronological_policy(
     if np.any(self.starVisits):
         raise ValueError("Configure the policy before observations.")
 
-    self._initialize_life_planning(
-        ayo_candidate_limit=ayo_candidate_limit,
-    )
+    if _temporal_mgg is None:
+        self._initialize_life_planning(
+            ayo_candidate_limit=ayo_candidate_limit,
+        )
+    else:
+        if policy != "mgg" or recover_unused_time:
+            raise ValueError("Temporal cache is supported only for MGG.")
+        self._initialize_life_planning(
+            ayo_candidate_limit=ayo_candidate_limit, temporal_only=True,
+        )
 
     config = self._life_scheduling_config
     config["policy"] = policy
     config["objective"] = objective
+
+    if _temporal_mgg is not None:
+        from EXOSIMS.util.LIFETemporalMGG import allocate_temporal_mgg
+
+        stars, fingerprint, progress = _temporal_mgg
+        mode = config["mode"]
+        windows = windows_from_keepout(
+            config["grid"], self.koMaps[mode["syst"]["name"]],
+        )
+        allocation, visits, counts, diagnostics = allocate_temporal_mgg(
+            stars, windows, config["end"], snr=float(mode["SNR"]),
+            objective=objective, overhead=config["overhead"],
+            multiplier=config["multiplier"], cutoff=config["cutoff"],
+            progress=progress,
+        )
+        config["windowed_visits"] = tuple(
+            Visit(v.star, v.departure, v.start, v.end, v.exposure) for v in visits
+        )
+        config["planned_allocation"] = allocation.copy()
+        config["temporal_counts"] = counts
+        config["temporal_cache_config_hash"] = fingerprint
+        config["temporal_mgg_diagnostics"] = diagnostics
+        if objective == "P":
+            config["covered"] = np.zeros(counts.shape[1], dtype=bool)
+        config["options"] = [
+            (np.array([t]), np.array([r]),
+             np.array([r / (config["overhead"] + config["multiplier"] * t)]))
+            if t > 0 and r > 0 else (np.empty(0), np.empty(0), np.empty(0))
+            for t, r in zip(allocation, counts.mean(axis=1))
+        ]
+        return
 
     if objective == "P":
         thresholds = np.stack(
@@ -2896,6 +2935,19 @@ def _select_life_action(self, now, visited):
 
         if now > visit.departure + 1e-9:
             raise RuntimeError("Visibility-aware scheduler missed a reserved visit.")
+
+        if "temporal_counts" in config:
+            counts = config["temporal_counts"][visit.star]
+            reward = float(np.mean(counts))
+            if config["objective"] == "P":
+                marginal = float(np.mean((counts > 0) & ~config["covered"]))
+                if marginal > 0:
+                    reward = marginal
+            return (
+                visit.star, visit.exposure,
+                config["overhead"] + config["multiplier"] * visit.exposure,
+                reward,
+            )
 
         matrix = config["planning_matrices"][visit.star]
 

@@ -793,8 +793,9 @@ class LIFESurveySimulation(SurveySimulation):
         n_bins=400,
         objective="E",
         recover_unused_time=False,
+        _temporal_mgg=None,
     ):
-        """Configure MGG-W, AYO, SLSQP-W or LinearJ for objective E or P."""
+        """Configure MGG, AYO, SLSQP or LinearJ for objective E or P."""
         return scheduling.configure_life_chronological_policy(
             self,
             policy=policy,
@@ -803,9 +804,10 @@ class LIFESurveySimulation(SurveySimulation):
             n_bins=n_bins,
             objective=objective,
             recover_unused_time=recover_unused_time,
+            **({"_temporal_mgg": _temporal_mgg} if _temporal_mgg is not None else {}),
         )
 
-    def _initialize_life_planning(self, ayo_candidate_limit=8):
+    def _initialize_life_planning(self, ayo_candidate_limit=8, *, temporal_only=False):
         """Prepare shared planning matrices, visibility and exposure options."""
         if not isinstance(ayo_candidate_limit, int) or ayo_candidate_limit < 1:
             raise ValueError("ayo_candidate_limit must be a positive integer.")
@@ -920,7 +922,7 @@ class LIFESurveySimulation(SurveySimulation):
         options = []
         planning_matrices = []
 
-        for sInd in range(TL.nStars):
+        for sInd in range(0 if temporal_only else TL.nStars):
             matrix = self.Completeness.get_ppop_detection_times(
                 TL,
                 sInd,
@@ -1213,7 +1215,10 @@ class LIFESurveySimulation(SurveySimulation):
             raise RuntimeError("LIFE scheduling failed the native keepout check.")
 
         if "covered" in config:
-            config["covered"] |= config["coverage_thresholds"][sInd] <= exposure
+            if "temporal_counts" in config:
+                config["covered"] |= config["temporal_counts"][sInd] > 0
+            else:
+                config["covered"] |= config["coverage_thresholds"][sInd] <= exposure
 
         if "recovery_covered" in config:
             config["recovery_covered"] |= (
