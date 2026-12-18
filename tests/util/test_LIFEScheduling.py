@@ -1420,3 +1420,105 @@ class TestFlexibleTemporalMGG(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "do not match"):
             allocate_temporal_mgg([star], [[[0,1]]], 1., snr=1.,
                                   constant_reference_matrices=[np.ones((3,1))])
+
+
+class TestGuidedTemporalSwap(unittest.TestCase):
+    @staticmethod
+    def star(fn):
+        return SimpleNamespace(universe_ids=np.arange(4), counts=fn)
+
+    def run_case(self, objective="E", top_k=3, native_check=None):
+        # Unequal fixed durations, compact schedule; swapping changes both starts.
+        stars = [
+            self.star(lambda t,e,s: np.array([0,1,0,0] if t < 2 else [1,1,1,0])),
+            self.star(lambda t,e,s: np.array([1,0,0,0])),
+        ]
+        windows = [np.array([[0., 5.]])]*2
+        alloc = np.array([1., 2.])
+        start = scheduling.pack_window_order(alloc, [0,1], windows, 5., .25, 1.)
+        result = scheduling.guided_swap_refinement(
+            start, stars, windows, 5., snr=5., objective=objective,
+            overhead=.25, top_k=top_k, native_check=native_check)
+        return start, result
+
+    def test_unequal_duration_swap_and_exact_score(self):
+        for objective in ("E","P"):
+            for top_k in (3,5):
+                start, (plan,total,metrics,trace) = self.run_case(objective, top_k)
+                self.assertEqual([v.star for v in plan], [1,0])
+                self.assertEqual({v.star:v.exposure for v in plan},
+                                 {v.star:v.exposure for v in start})
+                np.testing.assert_array_equal(total,[2,1,1,0])
+                self.assertEqual(metrics["accepted"],1)
+                self.assertEqual(metrics["attempted_targets"],6)
+                self.assertLessEqual(metrics["full_swap_trials"],6*top_k)
+                self.assertEqual(len(trace),1)
+
+    def test_native_rejection(self):
+        start,(plan,total,metrics,_) = self.run_case(
+            native_check=lambda v: v.star != 0 or v.start < 2.)
+        self.assertEqual(start,plan)
+        self.assertGreater(metrics["native_rejections"],0)
+
+    def test_probability_uses_joint_not_local_counts(self):
+        # A gets more local detections late, but those universes are already
+        # covered by B. The swap would lose mission-wide coverage.
+        stars = [self.star(lambda t,e,s: np.array([0,0,1,0] if t < 1 else [1,1,0,0])),
+                 self.star(lambda t,e,s: np.array([1,1,0,0]))]
+        windows = [np.array([[0.,3.]])]*2
+        visits = scheduling.pack_window_order(np.ones(2),[0,1],windows,3.,0.,1.)
+        for objective,expected in (("E",[1,0]),("P",[0,1])):
+            plan,_,_,_ = scheduling.guided_swap_refinement(
+                visits,stars,windows,3.,snr=5.,objective=objective)
+            self.assertEqual([v.star for v in plan],expected)
+
+    def test_infeasible_order_and_identity(self):
+        stars = [self.star(lambda t,e,s: np.ones(4,dtype=int)) for _ in range(2)]
+        windows = [np.array([[0.,1.]]),np.array([[1.,2.]])]
+        visits = scheduling.pack_window_order(np.ones(2),[0,1],windows,2.,0.,1.)
+        plan,_,metrics,_ = scheduling.guided_swap_refinement(
+            visits,stars,windows,2.,snr=5.)
+        self.assertEqual(plan,visits)
+        self.assertEqual(metrics["full_swap_trials"],0)
+        stars[1].universe_ids = np.array([1,0,2,3])
+        with self.assertRaises(ValueError):
+            scheduling.guided_swap_refinement(visits,stars,windows,2.,snr=5.)
+
+    def test_constant_background_and_empty_plan(self):
+        stars = [self.star(lambda t,e,s: np.array([1,0,1,0])) for _ in range(2)]
+        windows = [np.array([[0.,4.]])]*2
+        visits = scheduling.pack_window_order(np.ones(2),[0,1],windows,4.,.1,1.5)
+        for case in (visits,()):
+            plan,total,metrics,_ = scheduling.guided_swap_refinement(
+                case,stars,windows,4.,snr=5.,overhead=.1,multiplier=1.5)
+            self.assertEqual(case,plan)
+            self.assertEqual(metrics["accepted"],0)
+            np.testing.assert_array_equal(total,[len(case),0,len(case),0])
+
+    def test_top_k_limits_and_three_passes(self):
+        stars = [self.star(lambda t,e,s: np.array([1,0,0,1])) for _ in range(6)]
+        windows = [np.array([[0.,8.]]) for _ in stars]
+        visits = scheduling.pack_window_order(np.ones(6),list(range(6)),windows,8.,0.,1.)
+        for k in (3,5):
+            plan,_,metrics,_ = scheduling.guided_swap_refinement(
+                visits,stars,windows,8.,snr=5.,top_k=k)
+            self.assertEqual(plan,visits)
+            self.assertEqual(metrics["full_swap_trials"],3*6*k)
+            self.assertEqual(metrics["guide_nodes"],3*6*17)
+            self.assertEqual(metrics["accepted"],0)
+
+    def test_real_temporal_window_integration(self):
+        def make(sid, rates):
+            return TemporalStar(sid,sid,str(sid),np.arange(4),np.arange(5),
+                                np.arange(4),np.zeros(4,dtype=int),
+                                (TemporalWindow(np.array([0.,2.,4.]),rates/86400),))
+        a=make(0,np.array([[0.,0.,0.,0.],[0.,0.,0.,0.],[4.,4.,4.,4.]]))
+        b=make(1,np.ones((3,4))*4.)
+        windows=[np.array([[0.,4.]])]*2
+        initial=scheduling.pack_window_order(np.array([1.,2.]),[0,1],
+                                            windows,4.,0.,1.)
+        plan,total,metrics,_=scheduling.guided_swap_refinement(
+            initial,(a,b),windows,4.,snr=1.,top_k=3)
+        self.assertEqual([v.star for v in plan],[1,0])
+        np.testing.assert_array_equal(total,[2,2,2,2])
+        self.assertEqual(metrics["accepted"],1)

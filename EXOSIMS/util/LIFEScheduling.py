@@ -3419,3 +3419,177 @@ def configure_temporal_mgg(mission, directory, *, expected_config_hash,
     )
     return ss.configure_life_chronological_policy(
         policy="mgg", objective=objective, _temporal_mgg=binding)
+
+# Experimental post-allocation temporal refinement. Not a policy dispatcher.
+def guided_swap_refinement(visits, stars, windows, budget, *, snr,
+                           objective="E", overhead=0., multiplier=1.,
+                           cutoff=np.inf, top_k=3, passes=3,
+                           native_check=None, progress=None):
+    """Keep each target/exposure fixed; test a bounded set of order exchanges.
+
+    All epochs are mission days. Windows must be the intersection of native
+    keepout and cache support. Guide by A's marginal cached reward at actual
+    repacked starts; accept only by exact aligned mission counts.
+    """
+    if objective not in ("E", "P") or top_k not in (3, 5) or passes != 3:
+        raise ValueError("Unsupported guided refinement configuration.")
+    if (not np.isfinite(budget) or budget <= 0 or not np.isfinite(snr)
+            or snr <= 0 or not np.isfinite(overhead) or overhead < 0
+            or not np.isfinite(multiplier) or multiplier < 1
+            or np.isnan(cutoff) or cutoff <= 0):
+        raise ValueError("Invalid physical constraints.")
+    if not stars or len(stars) != len(windows):
+        raise ValueError("Star/window mismatch.")
+    n = len(stars[0].universe_ids)
+    if n == 0 or any(not np.array_equal(s.universe_ids, np.arange(n)) for s in stars):
+        raise ValueError("Unaligned planning universes.")
+    windows = tuple(np.asarray(w, dtype=float).reshape(-1, 2) for w in windows)
+    if any(np.any(~np.isfinite(w)) or np.any(w[:, 0] < 0)
+           or np.any(w[:, 1] <= w[:, 0]) or np.any(w[1:, 0] < w[:-1, 1])
+           for w in windows):
+        raise ValueError("Invalid visibility windows.")
+    plan = tuple(visits)
+    exposure = np.zeros(len(stars))
+    metrics = dict(passes=passes, top_k=top_k, attempted_targets=0,
+                   guide_nodes=0, pack_calls=0, feasible_guides=0,
+                   full_swap_trials=0, native_rejections=0, accepted=0,
+                   shifted_visit_scores=0, integrations=0, guide_seconds=0.,
+                   pack_seconds=0., integration_seconds=0., scoring_seconds=0.)
+    start_clock = perf_counter()
+
+    def validate(plan, check_native=False):
+        seen = set()
+        previous = 0.
+        for v in plan:
+            if (v.star in seen or not 0 <= v.star < len(stars)
+                    or not all(np.isfinite(x) for x in
+                               (v.departure, v.start, v.end, v.exposure))
+                    or v.exposure <= 0 or v.exposure > cutoff
+                    or v.departure < previous - 1e-10 or v.end > budget
+                    or abs(v.start-v.departure-overhead) > 1e-10
+                    or abs(v.end-v.start-multiplier*v.exposure) > 1e-10
+                    or not np.any((windows[v.star][:, 0] <= v.start)
+                                  & (v.end <= windows[v.star][:, 1]))):
+                raise ValueError("Infeasible or repeated visit.")
+            if check_native and native_check is not None and not native_check(v):
+                raise ValueError("Native keepout rejected visit.")
+            seen.add(v.star)
+            previous = v.end
+
+    validate(plan, True)
+    for v in plan:
+        exposure[v.star] = v.exposure
+
+    def score(v):
+        ts = perf_counter()
+        c = np.asarray(stars[v.star].counts(v.start, v.exposure, snr))
+        metrics["integrations"] += 1
+        metrics["integration_seconds"] += perf_counter() - ts
+        if c.shape != (n,) or c.dtype.kind not in "iu" or np.any(c < 0):
+            raise ValueError("Invalid universe counts.")
+        return c.astype(np.int64, copy=False)
+
+    def key(total):
+        e = int(total.sum())
+        p = int(np.count_nonzero(total))
+        return (e,) if objective == "E" else (p, e)
+
+    rows = {v.star: score(v) for v in plan}
+    total = sum(rows.values(), np.zeros(n, dtype=np.int64))
+    initial = key(total)
+    trace = []
+    for pass_no in range(1, passes + 1):
+        order = [v.star for v in plan]
+        pass_accepts = 0
+        for sid in order:
+            metrics["attempted_targets"] += 1
+            tg = perf_counter()
+            pos = next(i for i, v in enumerate(plan) if v.star == sid)
+            starts = np.array([v.start for v in plan])
+            old_total = total - rows[sid]
+            partners = set()
+            # Sample the feasible START interval, not instantaneous zodi alone.
+            # Project each sample onto the nearest other occupied science start.
+            other = np.array([i for i in range(len(plan)) if i != pos], dtype=int)
+            if other.size:
+                for a, b in windows[sid]:
+                    lo = max(float(a), overhead)
+                    hi = min(float(b), budget) - multiplier * exposure[sid]
+                    if hi < lo:
+                        continue
+                    for t in np.linspace(lo, hi, 17):
+                        metrics["guide_nodes"] += 1
+                        j = int(other[np.argmin(np.abs(starts[other] - t))])
+                        partners.add(j)
+            proposals = []
+            for j in sorted(partners):
+                lo, hi = sorted((pos, j))
+                block_order = [v.star for v in plan[lo:hi+1]]
+                block_order[0], block_order[-1] = block_order[-1], block_order[0]
+                before = plan[lo-1].end if lo else 0.
+                after = plan[hi+1].departure if hi+1 < len(plan) else budget
+                tick = perf_counter()
+                block = pack_window_order(exposure, block_order, windows, after,
+                                          overhead, multiplier, now=before)
+                metrics["pack_calls"] += 1
+                metrics["pack_seconds"] += perf_counter() - tick
+                if block is None:
+                    continue
+                proposed_a = next(v for v in block if v.star == sid)
+                a_counts = score(proposed_a)
+                proposals.append((key(old_total + a_counts), j, lo, hi, block, a_counts))
+                metrics["feasible_guides"] += 1
+            metrics["guide_seconds"] += perf_counter() - tg
+            proposals.sort(key=lambda p: (p[0], -p[1]), reverse=True)
+            best = None
+            best_key = key(total)
+            for _, j, lo, hi, block, a_counts in proposals[:top_k]:
+                metrics["full_swap_trials"] += 1
+                old = {v.star: v for v in plan[lo:hi+1]}
+                if native_check is not None and any(
+                        v != old[v.star] and not native_check(v) for v in block):
+                    metrics["native_rejections"] += 1
+                    continue
+                changed = {}
+                for v in block:
+                    if v.start == old[v.star].start:
+                        continue
+                    changed[v.star] = a_counts if v.star == sid else score(v)
+                    metrics["shifted_visit_scores"] += 1
+                tick = perf_counter()
+                trial = total.copy()
+                for s, c in changed.items():
+                    trial += c - rows[s]
+                trial_key = key(trial)
+                metrics["scoring_seconds"] += perf_counter() - tick
+                if trial_key > best_key:
+                    best_key = trial_key
+                    best = (j, lo, hi, block, changed, trial)
+            if best is not None:
+                j, lo, hi, block, changed, trial = best
+                partner = plan[j].star
+                old_e, old_p = int(total.sum()), int(np.count_nonzero(total))
+                plan = plan[:lo] + tuple(block) + plan[hi+1:]
+                validate(plan)
+                rows.update(changed)
+                total = trial
+                metrics["accepted"] += 1
+                pass_accepts += 1
+                trace.append(dict(pass_number=pass_no, star=sid, partner=partner,
+                                  changed=len(changed), E_before=old_e/n,
+                                  P_before=old_p/n, E_after=int(total.sum())/n,
+                                  P_after=int(np.count_nonzero(total))/n))
+            if progress is not None:
+                progress(pass_no, metrics["attempted_targets"], len(order)*passes,
+                         metrics["accepted"], perf_counter()-start_clock)
+        metrics[f"pass_{pass_no}_accepted"] = pass_accepts
+    validate(plan, True)
+    if {v.star: v.exposure for v in plan} != {v.star: v.exposure for v in visits}:
+        raise RuntimeError("Refinement changed fixed allocation.")
+    # Independent integration of final visit list, rather than trusting deltas.
+    recomputed = sum((score(v) for v in plan), np.zeros(n, dtype=np.int64))
+    if not np.array_equal(recomputed, total) or key(total) < initial:
+        raise RuntimeError("Exact joint-score audit failed.")
+    metrics.update(elapsed_seconds=perf_counter()-start_clock,
+                   planned_E=float(total.mean()), planned_P=float(np.mean(total > 0)))
+    return plan, total, metrics, trace
